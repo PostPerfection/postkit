@@ -17,7 +17,7 @@ jobs:
             grok-features: async grok-ffi libmpv icc
           - os: macos-latest
             grok-features: async grok-ffi libmpv icc
-          - os: windows-latest
+          - os: windows-2022
             grok-features: async grok-ffi libmpv icc
     steps:
       - uses: actions/checkout@v4
