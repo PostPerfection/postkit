@@ -328,7 +328,11 @@ pub fn run_encode_timeline(
             let frame = first_output_frame + progress.frame;
             on_progress(&PipelineProgress {
                 stage: progress.stage.clone(),
-                message: format!("Frame {frame}/{total_frames}"),
+                message: if progress.frame == 0 && progress.total_frames == 0 {
+                    format!("Starting clip at frame {first_output_frame}/{total_frames}")
+                } else {
+                    format!("Frame {frame}/{total_frames}")
+                },
                 frame,
                 total_frames,
                 fps: progress.fps,
@@ -1209,7 +1213,7 @@ fn run_encode_and_maybe_wrap(
     let report_start = || {
         on_progress(&PipelineProgress {
             stage: "encode".to_string(),
-            message: "Starting...".to_string(),
+            message: "Starting JPEG 2000 encoder…".to_string(),
             frame: 0,
             total_frames: 0,
             fps: 0.0,
@@ -1227,9 +1231,17 @@ fn run_encode_and_maybe_wrap(
         wrapped_stream_result(result, overlapped_wrap.as_mut())
     };
     // a cloned feed would keep the wrap waiting after the encoder returns
-    let run_stream = |opts: &StreamEncodeOptions, mxf_feed| {
+    let run_stream = |opts: &StreamEncodeOptions, mxf_feed, known_frame_count| {
         report_start();
-        stream_encode_inprocess_with_mxf_feed(opts, cancel, pause, mxf_feed, report_frame, &on_log)
+        stream_encode_inprocess_with_mxf_feed(
+            opts,
+            cancel,
+            pause,
+            mxf_feed,
+            known_frame_count,
+            report_frame,
+            &on_log,
+        )
     };
 
     match input_type {
@@ -1242,6 +1254,7 @@ fn run_encode_and_maybe_wrap(
                     ..stream_encode_options(options, &j2k_dir, first_output_frame)
                 },
                 mxf_feed,
+                None,
             ))?;
             on_log(&format!("[ENCODE] Done: {} frames", frames_encoded));
         }
@@ -1274,6 +1287,7 @@ fn run_encode_and_maybe_wrap(
                         ..compress
                     },
                     mxf_feed,
+                    Some(frames.len() as u64),
                 ))?;
             } else {
                 on_log(&format!("[ENCODE] Reading {} tiff stills", frames.len()));

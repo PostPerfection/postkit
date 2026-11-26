@@ -528,7 +528,7 @@ pub fn stream_encode_inprocess<F>(
 where
     F: FnMut(StreamProgress),
 {
-    stream_encode_inprocess_with_mxf_feed(opts, cancel, pause, None, on_progress, |_| {})
+    stream_encode_inprocess_with_mxf_feed(opts, cancel, pause, None, None, on_progress, |_| {})
 }
 
 /// Like [`stream_encode_inprocess`], but each codestream also goes to `mxf_feed`
@@ -539,13 +539,14 @@ pub fn stream_encode_inprocess_with_mxf_feed<F>(
     cancel: &Arc<AtomicBool>,
     pause: &Arc<AtomicBool>,
     mxf_feed: Option<crate::mxf_wrap::J2kFrameSender>,
+    known_frame_count: Option<u64>,
     on_progress: F,
     on_log: impl Fn(&str),
 ) -> EncodeResult
 where
     F: FnMut(StreamProgress),
 {
-    match decoded_frames(opts, &on_log) {
+    match decoded_frames(opts, known_frame_count, &on_log) {
         Ok((params, frames)) => {
             encode_frames(opts, &params, frames, cancel, pause, mxf_feed, on_progress)
         }
@@ -567,6 +568,7 @@ pub(crate) struct FramesToEncode<S> {
 
 fn decoded_frames(
     opts: &StreamEncodeOptions,
+    known_frame_count: Option<u64>,
     on_log: &dyn Fn(&str),
 ) -> Result<
     (
@@ -575,7 +577,7 @@ fn decoded_frames(
     ),
     String,
 > {
-    let probed = crate::ffmpeg_decode::probe(&opts.input, opts.decode_source)?;
+    let probed = crate::ffmpeg_decode::probe(&opts.input, opts.decode_source, known_frame_count)?;
     let (source_width, source_height, source_frames) =
         (probed.width, probed.height, probed.frame_count);
     if source_width == 0 || source_height == 0 {
@@ -994,7 +996,7 @@ mod tests {
         let stills = find_source_frames(dir.path()).unwrap();
         let list = dir.path().join("stills.ffconcat");
         write_image_concat_list(&stills, FrameRate::whole(24), &list).unwrap();
-        let probed = crate::ffmpeg_decode::probe(&list, DecodeSource::ImageList)
+        let probed = crate::ffmpeg_decode::probe(&list, DecodeSource::ImageList, None)
             .unwrap()
             .pixel_format;
         assert_eq!(probed.pix_fmt, "yuvj420p");

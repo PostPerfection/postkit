@@ -139,11 +139,11 @@ where
         output_dir: output_dir.to_path_buf(),
         picture_findings: crate::picture_findings::PictureFindings::default(),
     };
-    let probed = match crate::ffmpeg_decode::probe(input_video, crate::encode::DecodeSource::Video)
-    {
-        Ok(probed) => probed,
-        Err(e) => return failed(e),
-    };
+    let probed =
+        match crate::ffmpeg_decode::probe(input_video, crate::encode::DecodeSource::Video, None) {
+            Ok(probed) => probed,
+            Err(e) => return failed(e),
+        };
     let source = probed.pixel_format;
     if let Some(range) = frame_range
         && let Err(e) = range.check_against_probe(probed.frame_count)

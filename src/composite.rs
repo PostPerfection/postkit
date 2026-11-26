@@ -192,7 +192,7 @@ fn open_layer(
     params: &crate::grok_encoder::CompressParams,
     on_log: &dyn Fn(&str),
 ) -> Result<OpenedLayer, String> {
-    let probed = crate::ffmpeg_decode::probe(&layer.input, layer.decode_source)?;
+    let probed = crate::ffmpeg_decode::probe(&layer.input, layer.decode_source, None)?;
     let frame_range = layer.frames.frame_range();
     if let Some(range) = frame_range {
         range.check_against_probe(probed.frame_count)?;

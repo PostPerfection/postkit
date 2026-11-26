@@ -402,7 +402,11 @@ fn packet_count(path: &Path, source: DecodeSource, stream_index: usize) -> Resul
 }
 
 // what the ffprobe probes report, read from the stream the decode opens
-pub(crate) fn probe(path: &Path, source: DecodeSource) -> Result<SourceProbe, String> {
+pub(crate) fn probe(
+    path: &Path,
+    source: DecodeSource,
+    known_frame_count: Option<u64>,
+) -> Result<SourceProbe, String> {
     ready()?;
     let input = open_input(path, source)?;
     let index = chosen_video_stream(&input)
@@ -424,7 +428,10 @@ pub(crate) fn probe(path: &Path, source: DecodeSource) -> Result<SourceProbe, St
         && rate.numerator() > 0
         && rate.denominator() > 0
         && duration != ffi::AV_NOPTS_VALUE;
-    let frame_count = if measured_by_duration {
+    // counting the packets of an image list reads every image before the encode starts
+    let frame_count = if let Some(count) = known_frame_count {
+        count
+    } else if measured_by_duration {
         let seconds = duration as f64 * f64::from(stream.time_base());
         u64::from(crate::probe::frames_in(
             seconds,
@@ -1824,7 +1831,7 @@ mod tests {
     fn the_reader_decodes_this_many_frames_a_second() {
         let clip = std::env::var("POSTKIT_DECODE_MEASURE_CLIP").expect("a clip to measure");
         let filters = std::env::var("POSTKIT_DECODE_MEASURE_FILTERS").unwrap_or("fps=24".into());
-        let probed = probe(Path::new(&clip), DecodeSource::Video).unwrap();
+        let probed = probe(Path::new(&clip), DecodeSource::Video, None).unwrap();
         let (width, height) = match std::env::var("POSTKIT_DECODE_MEASURE_SIZE") {
             Ok(size) => {
                 let (width, height) = size.split_once('x').expect("WxH");

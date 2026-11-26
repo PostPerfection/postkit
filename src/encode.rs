@@ -108,18 +108,24 @@ pub fn detect_input_type(path: &Path) -> InputType {
     if path.is_dir() {
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
-                let ext = entry
-                    .path()
+                let candidate = entry.path();
+                if is_appledouble_sidecar(&candidate) {
+                    continue;
+                }
+                let ext = candidate
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_lowercase())
                     .unwrap_or_default();
-                match ext.as_str() {
-                    "j2c" | "j2k" => return InputType::J2kSequence,
+                let input_type = match ext.as_str() {
+                    "j2c" | "j2k" => InputType::J2kSequence,
                     "tif" | "tiff" | "dpx" | "exr" | "bmp" | "jpg" | "jpeg" | "png" => {
-                        return InputType::ImageSequence;
+                        InputType::ImageSequence
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if candidate.is_file() {
+                    return input_type;
                 }
             }
         }
@@ -160,12 +166,22 @@ pub fn detect_image_format(path: &Path) -> ImageFormat {
     }
 }
 
-/// Find source image files in a directory, sorted by name.
+fn is_appledouble_sidecar(path: &Path) -> bool {
+    // macos AppleDouble files are named ._ plus the name and extension of the file they describe
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+}
+
+/// Find source image frames in a directory, sorted by name.
 pub fn find_source_frames(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut frames: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.is_file() && detect_image_format(p) != ImageFormat::Unknown)
+        .filter(|p| {
+            !is_appledouble_sidecar(p)
+                && detect_image_format(p) != ImageFormat::Unknown
+                && p.is_file()
+        })
         .collect();
     frames.sort();
     Ok(frames)
@@ -209,6 +225,7 @@ pub fn source_raster(picture: &Path) -> Result<(u32, u32), String> {
         return Ok((frame.width, frame.height));
     }
     let info = crate::probe::probe_video(&measured)
+        .filter(|info| info.width > 0 && info.height > 0)
         .ok_or_else(|| format!("cannot read the picture size of {}", measured.display()))?;
     Ok((info.width, info.height))
 }
