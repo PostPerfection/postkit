@@ -617,7 +617,7 @@ fn parse_crop_line(line: &str) -> Option<(u32, u32, u32, u32)> {
 }
 
 /// Content duration in seconds, for spreading the samples over it.
-fn probe_duration_seconds(input: &Path, source: DecodeSource) -> Option<f64> {
+pub(crate) fn probe_duration_seconds(input: &Path, source: DecodeSource) -> Option<f64> {
     let output = std::process::Command::new("ffprobe")
         .args(["-v", "error"])
         .args(source.demuxer_args())

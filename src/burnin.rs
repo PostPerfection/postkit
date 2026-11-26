@@ -40,18 +40,20 @@ const DEFAULT_TEXT_FONT_SIZE: u32 = 24;
 const DEFAULT_TEXT_COLOUR: &str = "white";
 
 /// Burn subtitles or text into video frames using ffmpeg.
-pub fn burnin(opts: &BurninOptions) -> std::io::Result<()> {
-    let args = ffmpeg_args(opts)?;
-    let output = std::process::Command::new("ffmpeg").args(&args).output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(std::io::Error::other(format!(
-            "ffmpeg burn-in failed: {stderr}"
-        )));
-    }
-
-    Ok(())
+pub fn burnin(
+    opts: &BurninOptions,
+    on_progress: impl FnMut(crate::transcode::FfmpegProgress),
+) -> std::io::Result<()> {
+    let args = ffmpeg_args(opts)?.into_iter().map(Into::into).collect();
+    let never_cancelled = std::sync::atomic::AtomicBool::new(false);
+    crate::transcode::run_ffmpeg_until_cancelled(
+        args,
+        &opts.input,
+        &opts.output,
+        &never_cancelled,
+        on_progress,
+    )
+    .map_err(|stderr| std::io::Error::other(format!("ffmpeg burn-in failed: {stderr}")))
 }
 
 /// The ffmpeg command line `burnin` runs, built on its own so a test can read
@@ -421,8 +423,11 @@ mod tests {
             video_crf: Some(0),
             ..Default::default()
         };
-        burnin(&opts).unwrap();
+        let mut reports = Vec::new();
+        burnin(&opts, |progress| reports.push(progress)).unwrap();
         assert!(opts.output.exists());
+        let last = reports.last().expect("progress was reported");
+        assert_eq!(last.done_microseconds, last.total_microseconds);
     }
 
     #[test]
@@ -438,7 +443,7 @@ mod tests {
             position: "center".into(),
             ..Default::default()
         };
-        burnin(&opts).unwrap();
+        burnin(&opts, |_| {}).unwrap();
         assert!(opts.output.exists());
     }
 
@@ -454,7 +459,7 @@ mod tests {
             position: "top".into(),
             ..Default::default()
         };
-        burnin(&opts).unwrap();
+        burnin(&opts, |_| {}).unwrap();
         assert!(opts.output.exists());
     }
 }

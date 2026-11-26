@@ -81,6 +81,7 @@ pub mod preview;
 pub mod preview_colour;
 pub mod probe;
 pub mod profiles;
+pub mod progress_lines;
 pub mod prores;
 pub mod regxml;
 pub mod report;
