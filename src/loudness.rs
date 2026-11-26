@@ -4,6 +4,7 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::mpsc::SyncSender;
 
 /// EBU R128 loudness measurement result.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,11 +44,8 @@ pub fn measure_loudness(input: &Path) -> LoudnessResult {
             short_term_lufs: summary.short_term.lufs,
             channel_short_term_lufs: true_peak.channel_short_term_lufs,
             channel_true_peak_dbtp: true_peak.channel_true_peak_dbtp,
-            short_term_first_seconds: SHORT_TERM_WINDOW_SUB_BLOCKS as f64
-                * SHORT_TERM_SUB_BLOCK_MILLISECONDS as f64
-                / MILLISECONDS_PER_SECOND as f64,
-            short_term_step_seconds: SHORT_TERM_SUB_BLOCK_MILLISECONDS as f64
-                / MILLISECONDS_PER_SECOND as f64,
+            short_term_first_seconds: SHORT_TERM_FIRST_SECONDS,
+            short_term_step_seconds: SHORT_TERM_STEP_SECONDS,
             true_peak_at_seconds: true_peak.at_seconds,
             success: true,
             error: String::new(),
@@ -61,7 +59,7 @@ pub fn measure_loudness(input: &Path) -> LoudnessResult {
 }
 
 pub fn measure_true_peak_dbtp(input: &Path) -> Result<f64, AdjustError> {
-    Ok(stream_true_peak(&open_pcm(input)?, None)?.dbtp)
+    Ok(stream_true_peak(&open_pcm(input)?, Vec::new(), |_| {})?.dbtp)
 }
 
 // every level the wizards' loudness panel shows for one sound file
@@ -81,27 +79,31 @@ pub struct SoundLevels {
     pub true_peak_at_seconds: f64,
 }
 
-pub fn measure_sound_levels(sound: &Path) -> Result<SoundLevels, String> {
-    let loudness = measure_loudness(sound);
-    if !loudness.success {
-        return Err(format!("Cannot measure the loudness: {}", loudness.error));
-    }
-    let leq_m = measure_leq_m(sound);
-    if !leq_m.success {
-        return Err(format!("Cannot measure Leq(m): {}", leq_m.error));
-    }
+pub fn measure_sound_levels(
+    sound: &Path,
+    on_percent: impl FnMut(u8),
+) -> Result<SoundLevels, String> {
+    let measured = |error: AdjustError| format!("Cannot measure the loudness: {error}");
+    let pcm = open_pcm(sound).map_err(measured)?;
+    let (r128_sender, r128_meter) = spawn_r128_meter(pcm.spec);
+    let (leq_m_sender, leq_m_meter) = spawn_leq_m_meter(pcm.spec);
+    let true_peak = stream_true_peak(&pcm, vec![r128_sender, leq_m_sender], on_percent);
+    let summary = r128_meter.join().expect("r128 meter thread panicked");
+    let leq_m_db = leq_m_meter.join().expect("leq(m) meter thread panicked");
+    let true_peak = true_peak.map_err(measured)?;
+    let summary = summary.map_err(measured)?;
     Ok(SoundLevels {
-        integrated_lufs: loudness.integrated_lufs,
-        leq_m_db: leq_m.leq_m_db,
-        true_peak_dbtp: loudness.true_peak_dbtp,
-        range_lu: loudness.range_lu,
-        short_term_max_lufs: loudness.short_term_max_lufs,
-        short_term_lufs: loudness.short_term_lufs,
-        channel_short_term_lufs: loudness.channel_short_term_lufs,
-        channel_true_peak_dbtp: loudness.channel_true_peak_dbtp,
-        short_term_first_seconds: loudness.short_term_first_seconds,
-        short_term_step_seconds: loudness.short_term_step_seconds,
-        true_peak_at_seconds: loudness.true_peak_at_seconds,
+        integrated_lufs: summary.integrated_lufs,
+        leq_m_db,
+        true_peak_dbtp: true_peak.dbtp,
+        range_lu: summary.range_lu,
+        short_term_max_lufs: summary.short_term.max_lufs,
+        short_term_lufs: summary.short_term.lufs,
+        channel_short_term_lufs: true_peak.channel_short_term_lufs,
+        channel_true_peak_dbtp: true_peak.channel_true_peak_dbtp,
+        short_term_first_seconds: SHORT_TERM_FIRST_SECONDS,
+        short_term_step_seconds: SHORT_TERM_STEP_SECONDS,
+        true_peak_at_seconds: true_peak.at_seconds,
     })
 }
 
@@ -116,17 +118,30 @@ pub struct SoundMeasurement {
     pub channel_labels: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SoundMeasurementProgress {
+    Step { text: String },
+    // percent of the reading done, over the before and the delivered sound together
+    Measuring { percent: u8 },
+}
+
 pub fn measure_before_and_delivered(
     before_sound: &Path,
     delivered_sound: &Path,
     steps: Vec<String>,
     channel_labels: Vec<String>,
+    mut on_percent: impl FnMut(u8),
 ) -> Result<SoundMeasurement, String> {
-    let before = measure_sound_levels(before_sound)?;
-    let delivered = if delivered_sound == before_sound {
+    let delivered_is_before = delivered_sound == before_sound;
+    let passes: u32 = if delivered_is_before { 1 } else { 2 };
+    let mut on_pass_percent =
+        |pass: u32, percent: u8| on_percent(((pass * 100 + percent as u32) / passes) as u8);
+    let before = measure_sound_levels(before_sound, |percent| on_pass_percent(0, percent))?;
+    let delivered = if delivered_is_before {
         before.clone()
     } else {
-        measure_sound_levels(delivered_sound)?
+        measure_sound_levels(delivered_sound, |percent| on_pass_percent(1, percent))?
     };
     let channels = delivered.channel_short_term_lufs.len();
     if channel_labels.len() != channels {
@@ -159,6 +174,12 @@ const MILLISECONDS_PER_SECOND: u32 = 1000;
 
 // the 3 s short term window is this many sub blocks
 const SHORT_TERM_WINDOW_SUB_BLOCKS: usize = 30;
+
+const SHORT_TERM_FIRST_SECONDS: f64 = SHORT_TERM_WINDOW_SUB_BLOCKS as f64
+    * SHORT_TERM_SUB_BLOCK_MILLISECONDS as f64
+    / MILLISECONDS_PER_SECOND as f64;
+const SHORT_TERM_STEP_SECONDS: f64 =
+    SHORT_TERM_SUB_BLOCK_MILLISECONDS as f64 / MILLISECONDS_PER_SECOND as f64;
 
 // BS.1770 loudness of an energy is 10 * log10(energy) minus this
 const R128_LOUDNESS_OFFSET_DB: f64 = 0.691;
@@ -269,13 +290,13 @@ impl ShortTermMeter {
     }
 }
 
-fn stream_loudness(input: &Path) -> Result<(TruePeak, R128Summary), AdjustError> {
-    let pcm = open_pcm(input)?;
-    let channels = pcm.spec.channels as u32;
-    let rate = pcm.spec.sample_rate;
+type MeterThread<T> = std::thread::JoinHandle<Result<T, AdjustError>>;
+
+fn spawn_r128_meter(spec: WavSpec) -> (SyncSender<Vec<f32>>, MeterThread<R128Summary>) {
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<f32>>(QUEUED_BLOCKS_PER_METER);
-    let meter_thread = std::thread::spawn(move || -> Result<R128Summary, AdjustError> {
-        let mut meter = ShortTermMeter::new(channels, rate, Mode::I | Mode::LRA)?;
+    let meter_thread = std::thread::spawn(move || {
+        let mut meter =
+            ShortTermMeter::new(spec.channels as u32, spec.sample_rate, Mode::I | Mode::LRA)?;
         while let Ok(interleaved) = receiver.recv() {
             meter.add(&interleaved)?;
         }
@@ -286,7 +307,25 @@ fn stream_loudness(input: &Path) -> Result<(TruePeak, R128Summary), AdjustError>
             short_term,
         })
     });
-    let true_peak = stream_true_peak(&pcm, Some(sender));
+    (sender, meter_thread)
+}
+
+fn spawn_leq_m_meter(spec: WavSpec) -> (SyncSender<Vec<f32>>, std::thread::JoinHandle<f64>) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<f32>>(QUEUED_BLOCKS_PER_METER);
+    let meter_thread = std::thread::spawn(move || {
+        let mut energy = LeqMEnergy::new(spec.channels as usize, spec.sample_rate);
+        while let Ok(interleaved) = receiver.recv() {
+            energy.add(&interleaved);
+        }
+        energy.finish()
+    });
+    (sender, meter_thread)
+}
+
+fn stream_loudness(input: &Path) -> Result<(TruePeak, R128Summary), AdjustError> {
+    let pcm = open_pcm(input)?;
+    let (sender, meter_thread) = spawn_r128_meter(pcm.spec);
+    let true_peak = stream_true_peak(&pcm, vec![sender], |_| {});
     let summary = meter_thread.join().expect("r128 meter thread panicked");
     Ok((true_peak?, summary?))
 }
@@ -315,10 +354,11 @@ fn peak_dbtp(linear: f64) -> Option<f32> {
     (linear > 0.0).then(|| (20.0 * linear.log10()) as f32)
 }
 
-// per channel true peak and short term loudness, handing `also` the same interleaved blocks when it is there
+// per channel true peak and short term loudness, handing every `also` meter the same interleaved blocks
 fn stream_true_peak(
     input: &PcmInput,
-    also: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
+    also: Vec<SyncSender<Vec<f32>>>,
+    mut on_percent: impl FnMut(u8),
 ) -> Result<TruePeak, AdjustError> {
     let spec = input.spec;
     let channels = spec.channels as usize;
@@ -385,8 +425,16 @@ fn stream_true_peak(
             })
             .collect();
 
+        let mut frames_read: u64 = 0;
+        let mut percent_shown = None;
         let fed = read_blocks(input, |interleaved| {
             let frames = interleaved.len() / channels;
+            frames_read += frames as u64;
+            let percent = (frames_read * 100 / input.frames) as u8;
+            if percent_shown != Some(percent) {
+                on_percent(percent);
+                percent_shown = Some(percent);
+            }
             let mut planes: Vec<Vec<f32>> =
                 (0..channels).map(|_| Vec::with_capacity(frames)).collect();
             for frame in interleaved.chunks_exact(channels) {
@@ -398,7 +446,7 @@ fn stream_true_peak(
                 // a worker that stopped early says why through its join
                 let _ = sender.send(plane);
             }
-            if let Some(sender) = &also {
+            for sender in &also {
                 let _ = sender.send(interleaved.to_vec());
             }
             Ok(())
@@ -448,6 +496,7 @@ enum PcmContainer {
 struct PcmInput {
     path: std::path::PathBuf,
     spec: WavSpec,
+    frames: u64,
     container: PcmContainer,
 }
 
@@ -463,6 +512,7 @@ fn open_pcm(input: &Path) -> Result<PcmInput, AdjustError> {
     Ok(PcmInput {
         path: input.to_path_buf(),
         spec,
+        frames,
         container,
     })
 }
@@ -1792,6 +1842,54 @@ mod tests {
             (streamed.leq_m_db - in_memory).abs() < 0.01,
             "streamed {} dB, in memory {in_memory} dB",
             streamed.leq_m_db
+        );
+    }
+
+    #[test]
+    fn one_read_measures_what_the_separate_meters_measure() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("stepped6.wav");
+        write_stepped_tone(&src, int_spec(6, 24), 2.0);
+
+        let levels = measure_sound_levels(&src, |_| {}).unwrap();
+        let loudness = measure_loudness(&src);
+        let leq_m = measure_leq_m(&src);
+        assert!(loudness.success && leq_m.success);
+        assert_eq!(levels.integrated_lufs, loudness.integrated_lufs);
+        assert_eq!(levels.range_lu, loudness.range_lu);
+        assert_eq!(levels.true_peak_dbtp, loudness.true_peak_dbtp);
+        assert_eq!(levels.short_term_lufs, loudness.short_term_lufs);
+        assert_eq!(levels.leq_m_db, leq_m.leq_m_db);
+    }
+
+    #[test]
+    fn measuring_two_sounds_reports_percents_up_to_100() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join("before.wav");
+        let delivered = dir.path().join("delivered.wav");
+        write_stepped_tone(&before, int_spec(2, 24), 2.0);
+        write_stepped_tone(&delivered, int_spec(2, 24), 2.0);
+
+        let mut percents = Vec::new();
+        measure_before_and_delivered(
+            &before,
+            &delivered,
+            Vec::new(),
+            vec!["L".into(), "R".into()],
+            |percent| percents.push(percent),
+        )
+        .unwrap();
+        assert!(percents.is_sorted(), "{percents:?}");
+        assert_eq!(percents.last(), Some(&100), "{percents:?}");
+        assert!(
+            percents.iter().any(|&percent| percent > 0 && percent < 50),
+            "{percents:?}"
+        );
+        assert!(
+            percents
+                .iter()
+                .any(|&percent| percent > 50 && percent < 100),
+            "{percents:?}"
         );
     }
 
