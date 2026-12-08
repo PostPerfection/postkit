@@ -902,9 +902,9 @@ const QUALITY_FPS: u32 = 24;
 const QUALITY_FRAMES: u64 = 4;
 const NOISE_WIDTH: u32 = 512;
 const NOISE_HEIGHT: u32 = 270;
-// a smaller frame at PSNR 40 is under the minimum cinema codestream size
-const QUALITY_WIDTH: u32 = 1024;
-const QUALITY_HEIGHT: u32 = 540;
+// a smaller frame at PSNR 50 is under the minimum cinema codestream size
+const QUALITY_WIDTH: u32 = 2048;
+const QUALITY_HEIGHT: u32 = 1080;
 /// Well under what PSNR 60 needs for noise, so the fallback to rate allocation
 /// is the only thing that can hold the run to it.
 const NOISE_BYTE_CAP: u64 = 60_000;
@@ -982,16 +982,16 @@ fn a_higher_psnr_target_makes_larger_codestreams() {
         "format=yuv444p",
     );
 
-    let at_40: u64 = encode_codestream_sizes(&video, &dir.path().join("psnr40"), Some(40.0), None)
+    let at_50: u64 = encode_codestream_sizes(&video, &dir.path().join("psnr50"), Some(50.0), None)
         .iter()
         .sum();
-    let at_50: u64 = encode_codestream_sizes(&video, &dir.path().join("psnr50"), Some(50.0), None)
+    let at_60: u64 = encode_codestream_sizes(&video, &dir.path().join("psnr60"), Some(60.0), None)
         .iter()
         .sum();
 
     assert!(
-        at_50 > at_40,
-        "PSNR 50 should cost more than PSNR 40, got {at_50} and {at_40} bytes"
+        at_60 > at_50,
+        "PSNR 60 should cost more than PSNR 50, got {at_60} and {at_50} bytes"
     );
 }
 

@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- **Grok 21.2**: postkit builds against grok v21.2.0 and no longer sets `rate_control_algorithm`, which grok 21.1 removed. Rate control runs PCRD, as before.
 - **The watch folder runs `create` for both wizards**: `watch_directory` takes a `WatchCommand` and a closure giving each master's `PackageTarget`, runs the calling binary's `create` with the master's wav and subtitle sidecars, writes its output to the job log, moves the sidecars and then the master into `done/` or `failed/`, and posts the `created` or `failed` webhook. A master in `done/` or `failed/` now has its sidecars there already. A missing watch folder is an error. `job_log::job_log_path` and `fs::unused_path` are new, and `kdm_store` names a clashing KDM through `unused_path`.
 - **A GPU plugin that cannot start names its cause**: `use_gpu_with_authentication` turns the plugin's numbered init failure into a sentence, such as a rejected licence, a licence in use on another machine or an unreachable licence server.
 - **A video's mono tracks join into one sound**: new `embedded_sound` picks the sound inside a video. Several audio tracks that are all mono join in track order, so six mono tracks give one 6-channel sound. Anything else gives the one track ffmpeg takes with no map, a default track first, then the widest. The timeline's clip sound uses it, where it took the first audio track.

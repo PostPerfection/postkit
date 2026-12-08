@@ -1558,8 +1558,6 @@ pub(crate) fn build_cparameters(
         cparams.mct = if params.mct { 1 } else { 0 };
         cparams.rsiz = rsiz;
         cparams.numgbits = params.num_guard_bits;
-        // grok's default search tries every truncation point and halves the frame rate
-        cparams.rate_control_algorithm = _GRK_RATE_CONTROL_ALGORITHM_GRK_RATE_CONTROL_PCRD_OPT;
         cparams.framerate = params.grok_frame_rate();
         cparams.num_threads = params.threads_per_codec;
         cparams.apply_xyz_transform = params.apply_xyz_transform;
