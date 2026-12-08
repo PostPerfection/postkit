@@ -2,16 +2,14 @@ const WHOLE_PERCENT: u64 = 100;
 
 #[derive(Default)]
 pub struct ProgressLines {
-    last_printed: Option<(&'static str, u64)>,
+    last_printed: Option<(&'static str, Option<u64>)>,
 }
 
 impl ProgressLines {
     // the wizard GUIs parse these lines off a CLI's stderr, one per whole percent
     pub fn line_for(&mut self, stage: &'static str, done: u64, total: u64) -> Option<String> {
-        let percent = done
-            .saturating_mul(WHOLE_PERCENT)
-            .checked_div(total)
-            .unwrap_or(WHOLE_PERCENT);
+        // a zero total, such as a start report sent before the frames are counted, is no percent
+        let percent = done.saturating_mul(WHOLE_PERCENT).checked_div(total);
         let printed = Some((stage, percent));
         if self.last_printed == printed {
             return None;
@@ -54,6 +52,17 @@ mod tests {
             lines.last().unwrap(),
             &format!("progress hashes {HASHED_BYTES} {HASHED_BYTES}")
         );
+    }
+
+    #[test]
+    fn a_line_with_no_total_does_not_hide_the_last_line_of_the_stage() {
+        let mut progress_lines = ProgressLines::default();
+        let lines: Vec<String> = [(0, 0), (3, 3)]
+            .into_iter()
+            .filter_map(|(done, total)| progress_lines.line_for("encode", done, total))
+            .collect();
+
+        assert_eq!(lines, ["progress encode 0 0", "progress encode 3 3"]);
     }
 
     #[test]
