@@ -69,7 +69,7 @@ jobs:
         shell: bash
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip
-          unzip -q ffmpeg.zip
+          7z x -y -bso0 ffmpeg.zip
           echo "$(cygpath -w "$PWD/$(ls -d ffmpeg-*win64-gpl-8.1)/bin")" >> "$GITHUB_PATH"
 
       - name: Install xmlsec1 (Windows)
