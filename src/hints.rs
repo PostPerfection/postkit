@@ -90,7 +90,7 @@ pub struct CueRule {
     pub say: SayHint,
 }
 
-const SUBTITLE_RULES: [CueRule; 4] = [
+const SUBTITLE_RULES: [CueRule; 5] = [
     CueRule {
         offends: |context| {
             context.is_first && context.cue.start_ms < seconds_to_milliseconds(FIRST_CUE_SECONDS)
@@ -113,10 +113,24 @@ const SUBTITLE_RULES: [CueRule; 4] = [
         },
     },
     CueRule {
+        offends: |context| {
+            context
+                .previous_end_ms
+                .is_some_and(|previous_end_ms| context.cue.start_ms < previous_end_ms)
+        },
+        say: |file, at| {
+            format!(
+                "A subtitle in {file} at {at} starts before the one before it ends, so both are on screen together and draw over each other unless they are placed apart."
+            )
+        },
+    },
+    CueRule {
         offends: |context| match context.previous_end_ms {
             Some(previous_end_ms) => {
-                context.cue.start_ms
-                    < previous_end_ms + frames_to_milliseconds(SMALLEST_CUE_GAP_FRAMES, context.fps)
+                context.cue.start_ms >= previous_end_ms
+                    && context.cue.start_ms
+                        < previous_end_ms
+                            + frames_to_milliseconds(SMALLEST_CUE_GAP_FRAMES, context.fps)
             }
             None => false,
         },
@@ -209,7 +223,7 @@ fn frames_to_milliseconds(frames: f64, fps: f64) -> u64 {
     (frames / fps.max(1.0) * MILLISECONDS_PER_SECOND).round() as u64
 }
 
-fn format_cue_time(milliseconds: u64) -> String {
+pub(crate) fn format_cue_time(milliseconds: u64) -> String {
     let total_seconds = milliseconds / MILLISECONDS_PER_SECOND as u64;
     let hours = total_seconds / (SECONDS_PER_MINUTE * MINUTES_PER_HOUR);
     let minutes = total_seconds / SECONDS_PER_MINUTE % MINUTES_PER_HOUR;
@@ -314,7 +328,7 @@ mod tests {
 
     /// 2 frames at 24 fps is 83 ms.
     #[test]
-    fn cues_closer_than_two_frames_are_hinted_and_an_overlap_counts() {
+    fn cues_closer_than_two_frames_are_hinted_and_an_overlap_gets_its_own_hint() {
         let tight = vec![
             cue(10_000, 12_000, &["first"]),
             cue(12_082, 14_000, &["second"]),
@@ -329,7 +343,8 @@ mod tests {
             cue(10_000, 12_000, &["first"]),
             cue(11_000, 14_000, &["second"]),
         ];
-        assert!(mentions(overlapping, "less than 2 frames after"));
+        assert!(mentions(overlapping.clone(), "draw over each other"));
+        assert!(!mentions(overlapping, "less than 2 frames after"));
 
         let spaced = vec![
             cue(10_000, 12_000, &["first"]),

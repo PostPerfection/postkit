@@ -120,6 +120,7 @@ pub fn parse_dcp_subtitle(
                             bold: style.bold,
                             underline: style.underline,
                             color: style.color,
+                            font_scale: None,
                         });
                     }
                 } else {

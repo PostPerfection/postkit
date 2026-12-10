@@ -17,15 +17,13 @@ use super::{
 };
 use crate::colour::XyzToSrgb;
 use crate::preview::Display;
-use crate::subtitle_formats::{StyledCue, StyledRun, VAlign};
+use crate::subtitle_formats::{StyledCue, VAlign};
 
 // a worker finishing a frame wakes the scheduler sooner than this
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 // a timed wait on macOS can oversleep several times its length, past the next frame
 const PLAYING_WAIT_CAP: Duration = Duration::from_millis(4);
 const PRESENTATION_WINDOW_FRAMES: usize = 24;
-const SRT_EXTENSION: &str = "srt";
-const ASS_EXTENSIONS: [&str; 2] = ["ass", "ssa"];
 
 #[derive(Clone, Copy)]
 enum ClockSource {
@@ -132,7 +130,10 @@ fn open_timeline(source: &Path, options: &SourceOptions) -> Result<Timeline, Str
             let shift_milliseconds = (file.source_frame_at_time_zero as f64 / timeline.fps
                 * MILLISECONDS_PER_SECOND)
                 .round() as i64;
-            let cues = shifted_cues(parse_subtitles(&file.path)?, shift_milliseconds);
+            let cues = shifted_cues(
+                parse_subtitles(&file.path, timeline.fps)?,
+                shift_milliseconds,
+            );
             timeline.subtitles = Some(CompositionSubtitles::of_cues(cues));
         }
     }
@@ -875,7 +876,7 @@ impl Scheduler {
             self.track_mut(slot).cues.clear();
             return Ok(());
         };
-        let cues = parse_subtitles(file)?;
+        let cues = parse_subtitles(file, self.fps())?;
         self.fill_slot(slot, cues, None)?;
         let track = self.track_mut(slot);
         track.alternatives.clear();
@@ -1024,30 +1025,16 @@ impl Scheduler {
     }
 }
 
-fn parse_subtitles(file: &Path) -> Result<Vec<StyledCue>, String> {
-    let extension = file
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    if extension == SRT_EXTENSION {
-        return Ok(crate::subtitle_retime::parse_srt(&text)
-            .into_iter()
-            .map(|cue| StyledCue::text(cue.start_ms, cue.end_ms, vec![StyledRun::plain(cue.text)]))
-            .collect());
+fn parse_subtitles(file: &Path, frame_rate: f64) -> Result<Vec<StyledCue>, String> {
+    let parsed = crate::subtitle_formats::load::load_styled_cues(file, frame_rate)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    for warning in &parsed.warnings {
+        tracing::warn!(
+            "{}: subtitle tag not modelled, dropped: {warning}",
+            file.display()
+        );
     }
-    if ASS_EXTENSIONS.contains(&extension.as_str()) {
-        return crate::subtitle_formats::ass::parse_ass(&text)
-            .map(|parsed| parsed.cues)
-            .map_err(|reason| reason.to_string());
-    }
-    Err(format!(
-        "{} is a .{extension} subtitle, and the player reads only .{SRT_EXTENSION}, .{}, and .{}",
-        file.display(),
-        ASS_EXTENSIONS[0],
-        ASS_EXTENSIONS[1]
-    ))
+    Ok(parsed.cues)
 }
 
 #[cfg(test)]

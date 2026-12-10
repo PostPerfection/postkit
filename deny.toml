@@ -18,6 +18,7 @@ allow = [
     "0BSD",  # quoted_printable
     "MPL-2.0",  # option-ext
     "WTFPL",  # ffmpeg-next, ffmpeg-sys-next
+    "EUPL-1.2",  # ebustl-parser
 ]
 
 [bans]

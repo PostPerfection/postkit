@@ -8,7 +8,9 @@ use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use thiserror::Error;
 
+use crate::subtitle_formats::SubtitleError;
 use crate::subtitle_formats::dcp::parse_dcp_subtitle;
+use crate::subtitle_formats::text::decode_subtitle_text;
 use crate::timecode::{seconds_to_timecode, timecode_to_seconds};
 
 #[derive(Debug, Error)]
@@ -19,6 +21,8 @@ pub enum RetimeError {
     InvalidFramerate,
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Subtitle(#[from] SubtitleError),
 }
 
 #[derive(Debug, Clone)]
@@ -38,32 +42,6 @@ pub struct RetimeResult {
     pub output_file: PathBuf,
     pub entries_processed: u32,
     pub time_shift_ms: f64,
-}
-
-/// Format seconds as "HH:MM:SS,mmm" SRT time code.
-fn format_srt_time(seconds: f64) -> String {
-    let total = seconds.max(0.0);
-    let h = (total / 3600.0) as u32;
-    let rem = total - (h as f64) * 3600.0;
-    let m = (rem / 60.0) as u32;
-    let rem = rem - (m as f64) * 60.0;
-    let s = rem as u32;
-    let ms = ((rem - s as f64) * 1000.0).round() as u32;
-    format!("{:02}:{:02}:{:02},{:03}", h, m, s, ms)
-}
-
-/// Parse an SRT time code "HH:MM:SS,mmm" to seconds.
-fn parse_srt_time(t: &str) -> f64 {
-    let (hms, ms_str) = t.split_once(',').unwrap_or((t, "0"));
-    let parts: Vec<&str> = hms.split(':').collect();
-    if parts.len() != 3 {
-        return 0.0;
-    }
-    let h: f64 = parts[0].parse().unwrap_or(0.0);
-    let m: f64 = parts[1].parse().unwrap_or(0.0);
-    let s: f64 = parts[2].parse().unwrap_or(0.0);
-    let ms: f64 = ms_str.parse().unwrap_or(0.0);
-    h * 3600.0 + m * 60.0 + s + ms / 1000.0
 }
 
 /// Latest subtitle end time in seconds, or None when the document has no parsable timing.
@@ -130,58 +108,101 @@ pub struct SrtCue {
     pub text: String,
 }
 
-/// Parse SubRip (.srt) text into cues.
-///
-/// Standalone parser the apps can share (dcpwizard subtitle.rs and imfwizard
-/// subtitle_convert.rs each rolled their own). Lenient: blank lines separate
-/// cues, a numeric index line is optional, and cues without a valid timecode
-/// line are skipped.
-pub fn parse_srt(content: &str) -> Vec<SrtCue> {
+pub fn parse_srt(content: &str) -> Result<Vec<SrtCue>, SubtitleError> {
+    let lines: Vec<&str> = content
+        .lines()
+        .map(|line| line.trim_start_matches('\u{feff}'))
+        .collect();
     let mut cues = Vec::new();
-    let mut lines = content.lines().peekable();
-
-    while lines.peek().is_some() {
-        // skip blank separators
-        while lines.peek().is_some_and(|l| l.trim().is_empty()) {
-            lines.next();
+    let mut at = 0;
+    loop {
+        while at < lines.len() && lines[at].trim().is_empty() {
+            at += 1;
         }
-        if lines.peek().is_none() {
-            break;
+        if at == lines.len() {
+            return Ok(cues);
         }
-
-        // an optional numeric index line precedes the timecode line
-        let first = lines.next().unwrap().trim().to_string();
-        let (index, ts_line) = if first.contains("-->") {
-            (0, first)
+        let first = lines[at].trim();
+        let next_is_timing = lines.get(at + 1).is_some_and(|line| line.contains("-->"));
+        let (index, timing_at) = if first.contains("-->") {
+            (0, at)
+        } else if let Ok(index) = first.parse::<u32>() {
+            (index, at + 1)
+        } else if next_is_timing {
+            // srt players take any line above a timing line as the counter, and some editors write junk there
+            (0, at + 1)
         } else {
-            let idx = first.parse().unwrap_or(0);
-            match lines.next() {
-                Some(l) => (idx, l.trim().to_string()),
-                None => break,
-            }
+            return Err(srt_error(
+                at,
+                format!("expected a cue number or a timing line, found \"{first}\""),
+            ));
         };
-
-        let Some((start_ms, end_ms)) = parse_srt_timecode_line(&ts_line) else {
-            continue;
-        };
-
-        let mut text = String::new();
-        while lines.peek().is_some_and(|l| !l.trim().is_empty()) {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(lines.next().unwrap().trim());
+        let timing = lines
+            .get(timing_at)
+            .map(|line| line.trim())
+            .filter(|line| line.contains("-->"))
+            .ok_or_else(|| srt_error(timing_at, "expected a timing line after the cue number"))?;
+        let (start_ms, end_ms) =
+            srt_timing(timing).map_err(|reason| srt_error(timing_at, reason))?;
+        at = timing_at + 1;
+        let mut text_lines = Vec::new();
+        while at < lines.len() && !lines[at].trim().is_empty() {
+            text_lines.push(lines[at].trim());
+            at += 1;
         }
-
         cues.push(SrtCue {
             index,
             start_ms,
             end_ms,
-            text,
+            text: text_lines.join("\n"),
         });
     }
+}
 
-    cues
+fn srt_error(line_index: usize, reason: impl std::fmt::Display) -> SubtitleError {
+    SubtitleError::Parse(format!("SRT line {}: {reason}", line_index + 1))
+}
+
+fn srt_timing(line: &str) -> Result<(u64, u64), String> {
+    let (start, rest) = line
+        .split_once("-->")
+        .ok_or_else(|| format!("\"{line}\" has no -->"))?;
+    let start = start.trim();
+    // some SRT writers put X1: Y1: display coordinates after the end time
+    let end = rest
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("\"{line}\" has no end time"))?;
+    let start_ms = srt_timestamp_ms(start)?;
+    let end_ms = srt_timestamp_ms(end)?;
+    if end_ms < start_ms {
+        return Err(format!(
+            "the cue ends at {end}, before it starts at {start}"
+        ));
+    }
+    Ok((start_ms, end_ms))
+}
+
+fn srt_timestamp_ms(text: &str) -> Result<u64, String> {
+    let invalid = || format!("\"{text}\" is not a time like 00:01:02,345");
+    let number = |digits: &str| -> Result<u64, String> {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        digits.parse().map_err(|_| invalid())
+    };
+    let (clock, fraction) = text.split_once([',', '.']).unwrap_or((text, "0"));
+    let fields: Vec<&str> = clock.split(':').collect();
+    let (hours, minutes, seconds) = match fields[..] {
+        [hours, minutes, seconds] => (number(hours)?, number(minutes)?, number(seconds)?),
+        [minutes, seconds] => (0, number(minutes)?, number(seconds)?),
+        _ => return Err(invalid()),
+    };
+    if minutes >= 60 || seconds >= 60 || fraction.len() > 3 {
+        return Err(invalid());
+    }
+    let milliseconds = number(&format!("{fraction:0<3}"))?;
+    Ok(((hours * 60 + minutes) * 60 + seconds) * WHOLE_MILLISECONDS_PER_SECOND + milliseconds)
 }
 
 const WHOLE_MILLISECONDS_PER_SECOND: u64 = 1000;
@@ -213,17 +234,6 @@ pub fn format_srt(cues: &[SrtCue]) -> String {
     text
 }
 
-/// Parse a "HH:MM:SS,mmm --> HH:MM:SS,mmm" line into (start_ms, end_ms).
-fn parse_srt_timecode_line(line: &str) -> Option<(u64, u64)> {
-    let (a, b) = line.split_once("-->")?;
-    Some((srt_time_ms(a.trim()), srt_time_ms(b.trim())))
-}
-
-/// SRT time "HH:MM:SS,mmm" to milliseconds.
-fn srt_time_ms(t: &str) -> u64 {
-    (parse_srt_time(t) * 1000.0).round() as u64
-}
-
 /// Re-time a subtitle file from one framerate to another.
 pub fn retime_subtitles(opts: &RetimeOptions) -> Result<RetimeResult, RetimeError> {
     if !opts.input_file.exists() {
@@ -239,13 +249,13 @@ pub fn retime_subtitles(opts: &RetimeOptions) -> Result<RetimeResult, RetimeErro
 
     let ratio = tgt_fps / src_fps;
 
-    let content = fs::read_to_string(&opts.input_file)?;
+    let content = decode_subtitle_text(&fs::read(&opts.input_file)?)?;
     let is_ttml = content.contains("<tt");
 
     let (output, entries) = if is_ttml {
         retime_ttml(&content, src_fps, tgt_fps, ratio, opts.stretch)
     } else {
-        retime_srt(&content, ratio, opts.stretch)
+        retime_srt(&content, ratio, opts.stretch)?
     };
 
     fs::write(&opts.output_file, &output)?;
@@ -318,93 +328,23 @@ fn find_time_attr(s: &str) -> Option<(&str, &str, &str, &str)> {
     }
 }
 
-fn retime_srt(content: &str, ratio: f64, stretch: bool) -> (String, u32) {
-    let mut output = String::with_capacity(content.len());
-    let mut entries = 0u32;
-    let mut remaining = content;
-
-    while let Some(pos) = find_srt_timecode(remaining) {
-        let (prefix, start_tc, end_tc, rest) = pos;
-        output.push_str(prefix);
-
-        let start_secs = parse_srt_time(start_tc);
-        let end_secs = parse_srt_time(end_tc);
-
-        let new_start = if stretch {
-            start_secs / ratio
-        } else {
-            start_secs
-        };
-        let new_end = if stretch { end_secs / ratio } else { end_secs };
-
-        let _ = write!(
-            output,
-            "{} --> {}",
-            format_srt_time(new_start),
-            format_srt_time(new_end)
-        );
-        remaining = rest;
-        entries += 2;
+fn retime_srt(content: &str, ratio: f64, stretch: bool) -> Result<(String, u32), SubtitleError> {
+    let mut cues = parse_srt(content)?;
+    let scaled = |milliseconds: u64| (milliseconds as f64 / ratio).round() as u64;
+    for (number, cue) in cues.iter_mut().enumerate() {
+        cue.index = number as u32 + 1;
+        if stretch {
+            cue.start_ms = scaled(cue.start_ms);
+            cue.end_ms = scaled(cue.end_ms);
+        }
     }
-    output.push_str(remaining);
-
-    (output, entries)
-}
-
-fn find_srt_timecode(s: &str) -> Option<(&str, &str, &str, &str)> {
-    let arrow = " --> ";
-    let pos = s.find(arrow)?;
-
-    if pos < 12 {
-        let rest = &s[pos + arrow.len()..];
-        let (sub_prefix, start, end, sub_rest) = find_srt_timecode(rest)?;
-        let prefix_len = pos + arrow.len() + sub_prefix.len();
-        return Some((&s[..prefix_len], start, end, sub_rest));
-    }
-
-    let start_tc = &s[pos - 12..pos];
-    if !is_srt_tc(start_tc) {
-        let rest = &s[pos + arrow.len()..];
-        return find_srt_timecode(rest).map(|(sub_prefix, start, end, sub_rest)| {
-            let prefix_len = pos + arrow.len() + sub_prefix.len();
-            (&s[..prefix_len], start, end, sub_rest)
-        });
-    }
-
-    let after_arrow = &s[pos + arrow.len()..];
-    if after_arrow.len() < 12 {
-        return None;
-    }
-    let end_tc = &after_arrow[..12];
-    if !is_srt_tc(end_tc) {
-        return None;
-    }
-
-    let prefix = &s[..pos - 12];
-    let rest = &after_arrow[12..];
-    Some((prefix, start_tc, end_tc, rest))
-}
-
-fn is_srt_tc(s: &str) -> bool {
-    s.len() == 12 && s.as_bytes()[2] == b':' && s.as_bytes()[5] == b':' && s.as_bytes()[8] == b','
+    Ok((format_srt(&cues), cues.len() as u32 * 2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
-
-    #[test]
-    fn test_parse_srt_time() {
-        assert!((parse_srt_time("01:00:00,000") - 3600.0).abs() < 0.001);
-        assert!((parse_srt_time("00:01:30,500") - 90.5).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_format_srt_time() {
-        assert_eq!(format_srt_time(3600.0), "01:00:00,000");
-        assert_eq!(format_srt_time(90.5), "00:01:30,500");
-    }
 
     #[test]
     fn test_retime_srt_stretch() {
@@ -573,7 +513,7 @@ mod tests {
     #[test]
     fn parse_srt_reads_indexed_cues() {
         let srt = "1\n00:00:01,000 --> 00:00:04,000\nHello world\n\n2\n00:00:05,000 --> 00:00:08,500\nSecond\nline\n";
-        let cues = parse_srt(srt);
+        let cues = parse_srt(srt).unwrap();
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].index, 1);
         assert_eq!(cues[0].start_ms, 1000);
@@ -605,13 +545,24 @@ mod tests {
             text.contains("2\n01:02:05,042 --> 01:02:06,000\nSecond\nline\n"),
             "{text}"
         );
-        assert_eq!(parse_srt(&text), cues);
+        assert_eq!(parse_srt(&text).unwrap(), cues);
+    }
+
+    #[test]
+    fn a_counter_line_that_is_no_number_is_skipped_before_a_timing_line() {
+        let cues = parse_srt("1\n00:00:01,000 --> 00:00:02,000\none\n\n21 lol jk\n00:00:03,000 --> 00:00:04,000\ntwo\n").unwrap();
+        let texts: Vec<&str> = cues.iter().map(|cue| cue.text.as_str()).collect();
+        assert_eq!(texts, vec!["one", "two"]);
+        let error = parse_srt("21 lol jk\nno timing here\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("line 1"), "{error}");
     }
 
     #[test]
     fn parse_srt_tolerates_missing_index_line() {
         let srt = "00:00:01,000 --> 00:00:02,000\nNo index\n";
-        let cues = parse_srt(srt);
+        let cues = parse_srt(srt).unwrap();
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "No index");
     }

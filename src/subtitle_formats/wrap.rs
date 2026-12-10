@@ -59,6 +59,7 @@ struct Key {
     bold: bool,
     underline: bool,
     color: Option<Rgba>,
+    font_scale: Option<f32>,
 }
 
 impl Key {
@@ -68,6 +69,7 @@ impl Key {
             bold: r.bold,
             underline: r.underline,
             color: r.color,
+            font_scale: r.font_scale,
         }
     }
 }
@@ -142,6 +144,7 @@ fn rebuild_runs(flat: Vec<(char, Key)>) -> Vec<StyledRun> {
                 bold: key.bold,
                 underline: key.underline,
                 color: key.color,
+                font_scale: key.font_scale,
             }),
         }
     }
@@ -188,6 +191,7 @@ mod tests {
                     bold: false,
                     underline: false,
                     color: None,
+                    font_scale: None,
                 },
             ],
         );

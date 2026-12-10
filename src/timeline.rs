@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::composition_timeline::{PictureSegment, SegmentTrim, edl_segment, edl_uri};
 use crate::encode::{FrameRate, InputType, SourceColour};
 use crate::picture_processing::PictureProcessing;
-use crate::subtitle_retime::{SrtCue, format_srt, parse_srt};
+use crate::subtitle_formats::StyledCue;
+use crate::subtitle_formats::ass::format_ass;
+use crate::subtitle_formats::load::load_styled_cues;
 use crate::wav_io::{SampleFormat, WavReader, WavSpec, WavWriter};
 
 pub const TIMELINE_FORMAT_VERSION: u32 = 2;
@@ -641,40 +643,38 @@ fn write_silence(writer: &mut WavWriter, channels: u16, frames: u64) -> std::io:
     Ok(())
 }
 
+pub const JOINED_SUBTITLE_FILE: &str = "timeline_subtitles.ass";
+
 pub fn join_subtitles(timeline: &Timeline, output: &Path) -> Result<Option<PathBuf>, String> {
     if timeline.clips.iter().all(|clip| clip.subtitle.is_none()) {
         return Ok(None);
     }
     let fps = timeline.fps;
-    let mut joined: Vec<SrtCue> = Vec::new();
+    let mut joined: Vec<StyledCue> = Vec::new();
     for (clip, start) in timeline.clips.iter().zip(timeline.clip_starts()) {
         let Some(path) = &clip.subtitle else {
             continue;
         };
-        let text = std::fs::read_to_string(path)
+        let parsed = load_styled_cues(path, fps.as_f64())
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let in_point = milliseconds_at(clip.in_frame, fps);
         let out_point = milliseconds_at(clip.out_frame, fps);
         let place = milliseconds_at(start, fps);
-        for cue in parse_srt(&text) {
+        for cue in parsed.cues {
             if cue.end_ms <= in_point || cue.start_ms >= out_point {
                 continue;
             }
-            joined.push(SrtCue {
-                index: 0,
+            joined.push(StyledCue {
                 start_ms: cue.start_ms.max(in_point) - in_point + place,
                 end_ms: cue.end_ms.min(out_point) - in_point + place,
-                text: cue.text,
+                ..cue
             });
         }
     }
     // the clips are not listed in time order
     joined.sort_by_key(|cue| cue.start_ms);
-    for (number, cue) in joined.iter_mut().enumerate() {
-        cue.index = number as u32 + 1;
-    }
-    std::fs::write(output, format_srt(&joined))
-        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    let text = format_ass(&joined).map_err(|e| format!("cannot join the clip subtitles: {e}"))?;
+    std::fs::write(output, text).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
     Ok(Some(output.to_path_buf()))
 }
 
@@ -1326,28 +1326,34 @@ mod tests {
         ];
         clips[0].subtitle = Some(first);
         clips[2].subtitle = Some(second);
-        let output = directory.path().join("joined.srt");
+        let output = directory.path().join(JOINED_SUBTITLE_FILE);
         join_subtitles(&timeline(clips), &output).unwrap().unwrap();
 
-        let cues = parse_srt(&std::fs::read_to_string(&output).unwrap());
-        let timings: Vec<(u32, u64, u64, &str)> = cues
-            .iter()
-            .map(|cue| (cue.index, cue.start_ms, cue.end_ms, cue.text.as_str()))
-            .collect();
+        let timings = joined_timings(&output);
         assert_eq!(
             timings,
             vec![
-                (1, 0, 500, "straddles the in point"),
-                (2, 1000, 2000, "straddles the out point"),
-                (3, 2750, 3250, "second clip"),
+                (0, 500, "straddles the in point".to_string()),
+                (1000, 2000, "straddles the out point".to_string()),
+                (2750, 3250, "second clip".to_string()),
             ]
         );
+    }
+
+    fn joined_timings(output: &Path) -> Vec<(u64, u64, String)> {
+        let text = std::fs::read_to_string(output).unwrap();
+        crate::subtitle_formats::ass::parse_ass(&text)
+            .unwrap()
+            .cues
+            .iter()
+            .map(|cue| (cue.start_ms, cue.end_ms, cue.plain_text()))
+            .collect()
     }
 
     #[test]
     fn no_clip_subtitle_joins_to_none() {
         let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("joined.srt");
+        let output = directory.path().join(JOINED_SUBTITLE_FILE);
         let timeline = timeline(vec![clip(Path::new("/a.mov"), 0, 0, 1, ClipSound::None)]);
         assert_eq!(join_subtitles(&timeline, &output).unwrap(), None);
         assert!(!output.exists());
@@ -1496,14 +1502,10 @@ mod tests {
         ];
         clips[1].subtitle = Some(title);
         clips[2].subtitle = Some(late);
-        let output = directory.path().join("joined.srt");
+        let output = directory.path().join(JOINED_SUBTITLE_FILE);
         join_subtitles(&timeline(clips), &output).unwrap().unwrap();
 
-        let timings: Vec<(u64, u64, String)> =
-            parse_srt(&std::fs::read_to_string(&output).unwrap())
-                .into_iter()
-                .map(|cue| (cue.start_ms, cue.end_ms, cue.text))
-                .collect();
+        let timings = joined_timings(&output);
         assert_eq!(
             timings,
             vec![
@@ -1528,17 +1530,61 @@ mod tests {
         ];
         clips[0].subtitle = Some(late);
         clips[1].subtitle = Some(early);
-        let output = directory.path().join("joined.srt");
+        let output = directory.path().join(JOINED_SUBTITLE_FILE);
         join_subtitles(&timeline(clips), &output).unwrap().unwrap();
 
-        let cues: Vec<(u32, u64, String)> = parse_srt(&std::fs::read_to_string(&output).unwrap())
-            .into_iter()
-            .map(|cue| (cue.index, cue.start_ms, cue.text))
-            .collect();
+        let timings = joined_timings(&output);
         assert_eq!(
-            cues,
-            vec![(1, 0, "early".to_string()), (2, 2000, "late".to_string())]
+            timings,
+            vec![
+                (0, 500, "early".to_string()),
+                (2000, 2500, "late".to_string())
+            ]
         );
+    }
+
+    #[test]
+    fn clip_subtitles_from_ass_and_spruce_stl_join_with_their_styling() {
+        let directory = tempfile::tempdir().unwrap();
+        let ass = directory.path().join("first.ass");
+        std::fs::write(
+            &ass,
+            "[Script Info]\nScriptType: v4.00+\nPlayResY: 1000\n\n[V4+ Styles]\n\
+             Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Italic, Underline, Alignment, MarginV\n\
+             Style: Default,Arial,40,&H00FFFFFF,0,0,0,8,100\n\n[Events]\n\
+             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,plain {\\i1\\c&H0000FF&}red italic\n",
+        )
+        .unwrap();
+        let spruce = directory.path().join("second.stl");
+        std::fs::write(&spruce, "00:00:00:06 , 00:00:00:18 , a ^Bbold^B word\n").unwrap();
+
+        let picture = Path::new("/media/a.mov");
+        let mut clips = vec![
+            clip(picture, 0, 0, 24, ClipSound::None),
+            clip(picture, 24, 0, 24, ClipSound::None),
+        ];
+        clips[0].subtitle = Some(ass);
+        clips[1].subtitle = Some(spruce);
+        let output = directory.path().join(JOINED_SUBTITLE_FILE);
+        join_subtitles(&timeline(clips), &output).unwrap().unwrap();
+
+        let text = std::fs::read_to_string(&output).unwrap();
+        let cues = crate::subtitle_formats::ass::parse_ass(&text).unwrap().cues;
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].vposition, Some(10.0));
+        let red_italic = &cues[0].runs[1];
+        assert_eq!(red_italic.text, "red italic");
+        assert!(red_italic.italic);
+        assert_eq!(red_italic.color.map(|c| (c.r, c.g, c.b)), Some((255, 0, 0)));
+        assert_eq!((cues[1].start_ms, cues[1].end_ms), (1250, 1750));
+        let bold: Vec<&str> = cues[1]
+            .runs
+            .iter()
+            .filter(|run| run.bold)
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(bold, vec!["bold"]);
     }
 
     #[test]

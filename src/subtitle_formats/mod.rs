@@ -17,8 +17,15 @@ pub mod dcp;
 pub mod fcpxml;
 pub mod imsc;
 pub mod interop;
+pub mod load;
 pub mod mks;
 pub mod pac;
+pub mod scc;
+pub mod spruce;
+pub mod srt;
+pub mod stl;
+pub mod text;
+pub mod vtt;
 pub mod wrap;
 
 #[derive(Debug, Error)]
@@ -39,6 +46,19 @@ pub enum SubtitleError {
     MissingImage(PathBuf),
     #[error("Not a PNG (bad magic): {0}")]
     BadPng(PathBuf),
+}
+
+impl From<SubtitleError> for String {
+    fn from(error: SubtitleError) -> String {
+        error.to_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedCues {
+    pub cues: Vec<StyledCue>,
+    // override tags the cues used that have no equivalent here, each named once
+    pub warnings: Vec<String>,
 }
 
 /// Horizontal anchor for a cue.
@@ -106,13 +126,14 @@ const RGB_HEX_DIGITS: usize = 6;
 const RGBA_HEX_DIGITS: usize = 8;
 
 /// One run of text sharing a single style.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StyledRun {
     pub text: String,
     pub italic: bool,
     pub bold: bool,
     pub underline: bool,
     pub color: Option<Rgba>,
+    pub font_scale: Option<f32>,
 }
 
 impl StyledRun {
@@ -124,6 +145,7 @@ impl StyledRun {
             bold: false,
             underline: false,
             color: None,
+            font_scale: None,
         }
     }
 }
@@ -206,6 +228,7 @@ mod tests {
                     bold: false,
                     underline: false,
                     color: None,
+                    font_scale: None,
                 },
             ],
         );

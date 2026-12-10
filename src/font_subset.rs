@@ -8,7 +8,11 @@ use allsorts::binary::read::ReadScope;
 use allsorts::font::{Font, MatchingPresentation};
 use allsorts::font_data::FontData;
 use allsorts::subset::{CmapTarget, SubsetProfile, subset};
+use std::collections::BTreeSet;
+
 use thiserror::Error;
+
+use crate::subtitle_formats::StyledCue;
 
 #[derive(Debug, Error)]
 pub enum FontSubsetError {
@@ -64,6 +68,73 @@ pub fn subset_font(
     .map_err(|e| FontSubsetError::Subset(e.to_string()))
 }
 
+// spaces, line breaks and the zero-width and direction marks are laid out without a glyph
+fn needs_glyph(character: char) -> bool {
+    !(character.is_whitespace()
+        || character.is_control()
+        || matches!(
+            character,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'
+        ))
+}
+
+pub fn characters_needing_glyphs(cues: &[StyledCue]) -> BTreeSet<char> {
+    cues.iter()
+        .filter(|cue| cue.image.is_none())
+        .flat_map(|cue| cue.runs.iter().flat_map(|run| run.text.chars()))
+        .filter(|&character| needs_glyph(character))
+        .collect()
+}
+
+pub fn characters_missing_from_font(
+    font_bytes: &[u8],
+    characters: &BTreeSet<char>,
+) -> Result<BTreeSet<char>, FontSubsetError> {
+    let font_file = ReadScope::new(font_bytes)
+        .read::<FontData>()
+        .map_err(|e| FontSubsetError::Parse(e.to_string()))?;
+    let provider = font_file
+        .table_provider(0)
+        .map_err(|e| FontSubsetError::Parse(e.to_string()))?;
+    let mut font = Font::new(provider).map_err(|e| FontSubsetError::Parse(e.to_string()))?;
+    Ok(characters
+        .iter()
+        .copied()
+        .filter(|&character| {
+            font.lookup_glyph_index(character, MatchingPresentation::NotRequired, None)
+                .0
+                == 0
+        })
+        .collect())
+}
+
+const MISSING_CHARACTERS_LISTED: usize = 8;
+
+pub fn missing_glyphs_message(missing: &BTreeSet<char>, cues: &[StyledCue]) -> String {
+    let listed: Vec<String> = missing
+        .iter()
+        .take(MISSING_CHARACTERS_LISTED)
+        .map(|character| format!("{character} (U+{:04X})", u32::from(*character)))
+        .collect();
+    let more = missing.len().saturating_sub(MISSING_CHARACTERS_LISTED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    let first_cue = cues
+        .iter()
+        .find(|cue| cue.image.is_none() && cue.plain_text().chars().any(|c| missing.contains(&c)))
+        .map(|cue| {
+            format!(
+                ", first in the cue at {}",
+                crate::hints::format_cue_time(cue.start_ms)
+            )
+        })
+        .unwrap_or_default();
+    format!("no glyph for {}{more}{first_cue}", listed.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +184,33 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn characters_the_font_lacks_are_named_with_the_cue_that_first_uses_them() {
+        let bytes = std::fs::read(system_ttf()).unwrap();
+        let cues = vec![
+            StyledCue::text(
+                1_000,
+                2_000,
+                vec![crate::subtitle_formats::StyledRun::plain("A b\u{200f}")],
+            ),
+            StyledCue::text(
+                61_500,
+                62_000,
+                vec![crate::subtitle_formats::StyledRun::plain("A\u{10fffd}")],
+            ),
+        ];
+        let needed = characters_needing_glyphs(&cues);
+        assert_eq!(needed, BTreeSet::from(['A', 'b', '\u{10fffd}']));
+
+        let missing = characters_missing_from_font(&bytes, &needed).unwrap();
+        assert_eq!(missing, BTreeSet::from(['\u{10fffd}']));
+        let message = missing_glyphs_message(&missing, &cues);
+        assert!(
+            message.contains("U+10FFFD") && message.contains("00:01:01.500"),
+            "{message}"
+        );
     }
 
     #[test]

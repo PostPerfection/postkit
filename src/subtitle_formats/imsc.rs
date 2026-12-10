@@ -467,6 +467,7 @@ impl<'a> Style<'a> {
             bold: self.bold.unwrap_or(false),
             underline: self.underline.unwrap_or(false),
             color: self.color,
+            font_scale: None,
         }
     }
 }

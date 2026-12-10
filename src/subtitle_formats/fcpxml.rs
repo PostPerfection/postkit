@@ -128,6 +128,7 @@ fn build_cue(acc: CueAcc) -> StyledCue {
                 bold: s.bold,
                 underline: s.underline,
                 color: s.color,
+                font_scale: None,
             }
         })
         .collect();

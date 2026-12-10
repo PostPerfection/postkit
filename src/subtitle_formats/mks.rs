@@ -9,8 +9,8 @@ use std::process::Command;
 
 use uuid::Uuid;
 
-use super::{StyledCue, StyledRun, SubtitleError, ass};
-use crate::subtitle_retime::parse_srt;
+use super::text::decode_subtitle_text;
+use super::{ParsedCues, SubtitleError, ass, srt};
 
 /// A subtitle stream in the container (subtitle-relative index + codec name).
 #[derive(Debug, Clone)]
@@ -59,10 +59,7 @@ pub fn list_subtitle_streams(path: &Path) -> Result<Vec<SubStream>, SubtitleErro
 ///
 /// `stream_index` selects the subtitle-relative stream (0-based); `None` picks
 /// the first. ASS/SSA streams keep styling; text streams come back as plain runs.
-pub fn parse_mks(
-    path: &Path,
-    stream_index: Option<usize>,
-) -> Result<Vec<StyledCue>, SubtitleError> {
+pub fn parse_mks(path: &Path, stream_index: Option<usize>) -> Result<ParsedCues, SubtitleError> {
     let streams = list_subtitle_streams(path)?;
     let idx = stream_index.unwrap_or(0);
     let stream = streams
@@ -93,16 +90,14 @@ pub fn parse_mks(
         ));
     }
 
-    let content = std::fs::read_to_string(&tmp)?;
+    let bytes = std::fs::read(&tmp)?;
     let _ = std::fs::remove_file(&tmp);
+    let content = decode_subtitle_text(&bytes)?;
 
     if is_ass {
-        Ok(ass::parse_ass(&content)?.cues)
+        ass::parse_ass(&content)
     } else {
-        Ok(parse_srt(&content)
-            .into_iter()
-            .map(|c| StyledCue::text(c.start_ms, c.end_ms, vec![StyledRun::plain(c.text)]))
-            .collect())
+        srt::parse_srt_styled(&content)
     }
 }
 
@@ -130,7 +125,7 @@ mod tests {
             String::from_utf8_lossy(&mux.stderr)
         );
 
-        let cues = parse_mks(&mkv, None).unwrap();
+        let cues = parse_mks(&mkv, None).unwrap().cues;
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].plain_text(), "Hello mks");
         assert_eq!(cues[0].start_ms, 1000);

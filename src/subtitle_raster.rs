@@ -527,12 +527,21 @@ impl SubtitleBurn {
             )));
         }
         style.validate().map_err(SubtitleError::Parse)?;
-        let rasterizer = SubtitleRasterizer::new(font)?;
+        let mut rasterizer = SubtitleRasterizer::new(font)?;
         let has_text = cues.iter().any(|cue| cue.image.is_none());
         if has_text && !rasterizer.has_font() {
             return Err(SubtitleError::Parse(
                 "no font found to burn subtitles with: install a system font or pass one".into(),
             ));
+        }
+        let missing = rasterizer
+            .characters_no_font_draws(crate::font_subset::characters_needing_glyphs(&cues));
+        if !missing.is_empty() {
+            return Err(SubtitleError::Parse(format!(
+                "the burn-in fonts have {}, so those characters burn in as empty boxes: install a \
+                 font that covers them or pass one",
+                crate::font_subset::missing_glyphs_message(&missing, &cues)
+            )));
         }
         Ok(SubtitleBurn {
             cues,
@@ -657,6 +666,29 @@ impl SubtitleRasterizer {
         })
     }
 
+    fn characters_no_font_draws(
+        &mut self,
+        mut remaining: std::collections::BTreeSet<char>,
+    ) -> std::collections::BTreeSet<char> {
+        let faces: Vec<(cosmic_text::fontdb::ID, cosmic_text::fontdb::Weight)> = self
+            .fonts
+            .db()
+            .faces()
+            .map(|face| (face.id, face.weight))
+            .collect();
+        // cosmic-text draws a character from any loaded face when the chosen one lacks it
+        for (id, weight) in faces {
+            if remaining.is_empty() {
+                break;
+            }
+            if let Some(font) = self.fonts.get_font(id, weight) {
+                let charmap = font.as_swash().charmap();
+                remaining.retain(|&character| charmap.map(character) == 0);
+            }
+        }
+        remaining
+    }
+
     /// Whether any face at all is available. False means fontdb found no system
     /// font and the caller supplied none, so text cues would render empty.
     pub fn has_font(&self) -> bool {
@@ -717,7 +749,12 @@ impl SubtitleRasterizer {
             .runs
             .iter()
             .filter(|run| !run.text.is_empty())
-            .map(|run| (run.text.as_str(), run_attrs(&base, run, style)))
+            .map(|run| {
+                (
+                    run.text.as_str(),
+                    run_attrs(&base, run, style, font_size, line_height),
+                )
+            })
             .collect();
         if spans.is_empty() {
             return None;
@@ -939,8 +976,17 @@ fn base_attrs<'a>(family: Option<&'a str>, style: &BurnStyle) -> Attrs<'a> {
     attrs
 }
 
-fn run_attrs<'a>(base: &Attrs<'a>, run: &StyledRun, style: &BurnStyle) -> Attrs<'a> {
+fn run_attrs<'a>(
+    base: &Attrs<'a>,
+    run: &StyledRun,
+    style: &BurnStyle,
+    font_size: f32,
+    line_height: f32,
+) -> Attrs<'a> {
     let mut attrs = base.clone();
+    if let Some(scale) = run.font_scale {
+        attrs = attrs.metrics(Metrics::new(font_size * scale, line_height * scale));
+    }
     if run.bold {
         attrs = attrs.weight(Weight::BOLD);
     }
@@ -1512,6 +1558,35 @@ mod tests {
     }
 
     #[test]
+    fn a_font_scale_draws_the_run_larger() {
+        let mut raster = rasterizer();
+        let style = BurnStyle::default();
+        let plain = raster
+            .render(&[cue("Hamburgefonstiv")], 0, WIDTH, HEIGHT, &style)
+            .unwrap();
+        let doubled = StyledRun {
+            text: "Hamburgefonstiv".into(),
+            font_scale: Some(2.0),
+            ..StyledRun::plain("")
+        };
+        let large = raster
+            .render(
+                &[StyledCue::text(0, 1000, vec![doubled])],
+                0,
+                WIDTH,
+                HEIGHT,
+                &style,
+            )
+            .unwrap();
+        assert!(
+            large[0].width > plain[0].width * 3 / 2,
+            "a doubled run drew {} pixels wide against {}",
+            large[0].width,
+            plain[0].width
+        );
+    }
+
+    #[test]
     fn a_run_colour_overrides_the_default_colour() {
         let mut raster = rasterizer();
         let red = StyledRun {
@@ -2010,6 +2085,25 @@ mod tests {
                 "{overrides:?} was accepted, or reported as something else: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_character_no_installed_font_draws_refuses_the_burn() {
+        let cues = vec![StyledCue::text(
+            1_000,
+            2_000,
+            vec![StyledRun::plain("hi \u{10fffd}")],
+        )];
+        let error = SubtitleBurn::new(cues, None, BurnStyle::default(), 24.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("U+10FFFD") && error.contains("00:00:01.000"),
+            "{error}"
+        );
+
+        let drawable = vec![StyledCue::text(1_000, 2_000, vec![StyledRun::plain("hi")])];
+        SubtitleBurn::new(drawable, None, BurnStyle::default(), 24.0).unwrap();
     }
 
     #[test]

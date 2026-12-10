@@ -34,6 +34,8 @@ pub fn parse_pac(buffer: &[u8], codepage: u8) -> Result<Vec<StyledCue>, Subtitle
     Ok(cues)
 }
 
+const PAC_ROWS: f32 = 12.0;
+
 fn next_paragraph(buffer: &[u8], index: &mut usize) -> Option<StyledCue> {
     // locate the next 0xFE record marker, preceded by a 0x60..0x67 spot byte
     loop {
@@ -117,6 +119,7 @@ fn next_paragraph(buffer: &[u8], index: &mut usize) -> Option<StyledCue> {
             bold: false,
             underline: false,
             color: None,
+            font_scale: None,
         });
     }
 
@@ -132,10 +135,13 @@ fn next_paragraph(buffer: &[u8], index: &mut usize) -> Option<StyledCue> {
     } else {
         VAlign::Bottom
     };
-    let vposition = if vertical_alignment >= 2 {
-        Some(vertical_alignment as f32 * 100.0 / 12.0)
-    } else {
-        None
+    // PAC rows run 0 to 11 down the screen, and vposition is measured from the anchored edge
+    let vposition = match valign {
+        VAlign::Top => Some(f32::from(vertical_alignment) * 100.0 / PAC_ROWS),
+        VAlign::Bottom => {
+            Some((PAC_ROWS - 1.0 - f32::from(vertical_alignment)).max(0.0) * 100.0 / PAC_ROWS)
+        }
+        VAlign::Middle => None,
     };
 
     Some(StyledCue {
