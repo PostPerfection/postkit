@@ -15,10 +15,10 @@ use postkit::pipeline::{
     run_encode_timeline_stretch_and_wrap_picture, run_encode_with_options, timeline_stretches,
 };
 use postkit::still::{StillHold, build_still_frames};
-use postkit::subtitle_retime::parse_srt;
+use postkit::subtitle_formats::ass::parse_ass;
 use postkit::timeline::{
-    Clip, ClipSound, RenderedStretch, SoundTrack, SourceLength, TIMELINE_FORMAT_VERSION, Timeline,
-    join_subtitles, mpv_edl_uri, probe_source, render_sound,
+    Clip, ClipSound, JOINED_SUBTITLE_FILE, RenderedStretch, SoundTrack, SourceLength,
+    TIMELINE_FORMAT_VERSION, Timeline, join_subtitles, mpv_edl_uri, probe_source, render_sound,
 };
 use postkit::wav_io::WavReader;
 
@@ -180,19 +180,21 @@ fn two_trimmed_clips_build_one_picture_sound_and_subtitle_track() {
         Some(&(second_in_point + (12 * SAMPLES_PER_FRAME) as i32 - 1))
     );
 
-    let subtitle = join_subtitles(&timeline, &directory.path().join("joined.srt"))
+    let subtitle = join_subtitles(&timeline, &directory.path().join(JOINED_SUBTITLE_FILE))
         .unwrap()
         .expect("both clips carry subtitles");
-    let cues: Vec<(u64, u64, String)> = parse_srt(&std::fs::read_to_string(subtitle).unwrap())
-        .into_iter()
-        .map(|cue| (cue.start_ms, cue.end_ms, cue.text))
+    let cues: Vec<(u64, u64, String)> = parse_ass(&std::fs::read_to_string(subtitle).unwrap())
+        .unwrap()
+        .cues
+        .iter()
+        .map(|cue| (cue.start_ms, cue.end_ms, cue.plain_text()))
         .collect();
     assert_eq!(
         cues,
         vec![
             (250, 750, "in the window".to_string()),
             (950, 1000, "runs past the out point".to_string()),
-            (1033, 1233, "second clip".to_string()),
+            (1040, 1240, "second clip".to_string()),
         ]
     );
 
