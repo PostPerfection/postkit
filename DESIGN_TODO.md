@@ -4,7 +4,6 @@
   - Every package bundles the FFmpeg and libmpv libraries from the
     PostPerfection/ffmpeg-mpv-builds release the build linked, the deb and rpm
     drop the distro libmpv dependency, and setup-libmpv is archived afterwards.
-  - FFmpeg 9, as a bump on its own.
   - A device denoiser of our own, written from scratch. `atadenoise` and
     `hqdn3d` both run about 28 fps on 4K on hercules, so a denoised encode
     stays CPU bound.
@@ -19,6 +18,15 @@
 - Stereoscopic JPEG 2000 stays on libmpv. `GrokPlayer::accepts` returns false for
   `EssenceType::Jpeg2000Stereo` and `load` refuses it by name, because the mono
   AS-DCP reader cannot read it. Needs asdcplib's stereo reader.
+- Remove libmpv once g2g covers what it still does (2026-12-14). In guikit the
+  OpenGL setup (`init_opengl`, `is_initialized`) goes through the mpv core,
+  `render_software` errors on g2g, `timeline_backend` sends every timeline
+  without JPEG 2000 to `Backend::Mpv`, and stereoscopic JPEG 2000 plays on mpv
+  (item above). In postkit `mpv_render` with the level meter and OSD overlay,
+  `composited_preview` and `timeline` call libmpv. After the move the `libmpv`
+  feature goes, ffmpeg-mpv-builds drops mpv, libplacebo, LuaJIT and
+  libdisplay-info and keeps FFmpeg for g2g-player, and the level meter,
+  non-blocking render and embedded playback hand pass items close with it.
 - Verify the non-blocking render live (2026-08-17). `render_opengl` now passes
   `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 0` with `video-timing-offset` 0,
   because the default wait parked the app's main thread for most of each frame

@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- **FFmpeg 9.1 with the deckard-ffmpeg library patches**: CI links ffmpeg-mpv-builds v2.0.0, which builds FFmpeg release/9.1 with the AVX2 swscale and ProRes kernels, faster mov and matroska index loading, and libdav1d frame skipping from deckard-ffmpeg. `ffmpeg-next` is 9.1, and the libraries are libavcodec 63.
 - **Overlapping subtitles get their own hint**: `subtitle_hints` says when a subtitle starts before the one before it ends, so both draw over each other unless they are placed apart. The two-frame gap hint no longer fires on an overlap.
 - **Subtitle parsers raise on what they cannot read**: `subtitle_retime::parse_srt` returns a `Result` and names the line of a malformed cue. It reads hours left out, `.` before the milliseconds, trailing coordinates and a counter line that is not a number. A malformed ASS line raises too, and tags with no meaning in `StyledCue` are listed in `warnings`. `ParsedCues` replaces `AssParsed`, and `parse_mks` returns it. `StyledRun` no longer implements `Eq`.
 - **Timeline subtitles are joined as ASS**: `timeline::join_subtitles` loads every clip format through `load_styled_cues` and writes `JOINED_SUBTITLE_FILE`, now `timeline_subtitles.ass`, so the clips' styling and placement carry through.

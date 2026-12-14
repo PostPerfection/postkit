@@ -84,15 +84,15 @@ Cargo features: `grok-ffi` (J2K encoder), `libmpv` (embedded player), `async`
 the system liblcms2 or builds the copy lcms2-sys bundles).
 All off by default, except `ffmpeg` (in-process video decode).
 
-The `ffmpeg` feature links the FFmpeg 8.1.3 LGPL libraries through ffmpeg-next
+The `ffmpeg` feature links the FFmpeg 9.1 LGPL libraries through ffmpeg-next
 9, and the `libmpv` feature links libmpv. Both come from one
 [PostPerfection/ffmpeg-mpv-builds](https://github.com/PostPerfection/ffmpeg-mpv-builds)
 release. Unpack the archive for the platform and point the build at it the way
 its setup action does: on Linux and macOS put its `lib/pkgconfig` first on
 `PKG_CONFIG_PATH` and its `lib` on `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH`, on
 Windows set `FFMPEG_DIR` to the unpacked directory and `MPV_LIB_DIR` to its
-`lib`, and put its `bin` on `PATH`. bindgen needs libclang. CI installs v1.0.0
-with `PostPerfection/ffmpeg-mpv-builds@v1.0.0`. On a box with a distro FFmpeg,
+`lib`, and put its `bin` on `PATH`. bindgen needs libclang. CI installs v2.0.0
+with `PostPerfection/ffmpeg-mpv-builds@v2.0.0`. On a box with a distro FFmpeg,
 set `FFMPEG_DIR` on Linux and macOS too, so `$FFMPEG_DIR/lib` goes first on the
 link path. postkit refuses libraries whose major versions differ from its
 headers at the first decode.
