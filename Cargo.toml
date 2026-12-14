@@ -184,3 +184,10 @@ required-features = ["ffmpeg"]
 [[test]]
 name = "timeline_e2e"
 required-features = ["grok-ffi", "ffmpeg"]
+
+# bindgen in the ffmpeg-sys-next build script overflows the stack on Windows when unoptimised
+[profile.dev.build-override]
+opt-level = 1
+
+[profile.release.build-override]
+opt-level = 1
