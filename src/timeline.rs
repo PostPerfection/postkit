@@ -386,6 +386,12 @@ pub fn probe_source(picture: &Path) -> Result<SourceLength, String> {
     }
     match crate::encode::detect_input_type(picture) {
         InputType::Video => {
+            if !crate::prores::has_ffprobe() {
+                return Err(
+                    "ffprobe was not found on the PATH, install ffmpeg and start the app again"
+                        .to_string(),
+                );
+            }
             let info = crate::probe::probe_video(picture)
                 .ok_or_else(|| "ffprobe cannot read it".to_string())?;
             if info.total_frames == 0 || info.fps_num == 0 || info.fps_den == 0 {
@@ -871,6 +877,36 @@ mod tests {
             source_colour: SourceColour::default(),
             picture_processing: PictureProcessing::default(),
         }
+    }
+
+    const WITHOUT_FFPROBE: &str = "POSTKIT_TEST_WITHOUT_FFPROBE";
+
+    // windows finds the FFmpeg dlls of the test binary through PATH
+    #[cfg(unix)]
+    #[test]
+    fn a_video_measured_without_ffprobe_names_the_missing_program() {
+        if std::env::var_os(WITHOUT_FFPROBE).is_some() {
+            let directory = tempfile::tempdir().unwrap();
+            let video = directory.path().join("clip.mov");
+            std::fs::write(&video, b"moov").unwrap();
+            let error = probe_source(&video).unwrap_err();
+            assert!(error.contains("ffprobe was not found"), "{error}");
+            return;
+        }
+        let without_ffprobe = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "timeline::tests::a_video_measured_without_ffprobe_names_the_missing_program",
+            ])
+            .env(WITHOUT_FFPROBE, "1")
+            .env("PATH", "/nonexistent")
+            .output()
+            .unwrap();
+        assert!(
+            without_ffprobe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&without_ffprobe.stdout)
+        );
     }
 
     fn on_layer(mut clip: Clip, layer: u32) -> Clip {

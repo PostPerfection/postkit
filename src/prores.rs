@@ -75,11 +75,7 @@ impl Default for ProResDcpOptions {
 
 /// Check if ffprobe is available.
 pub fn has_ffprobe() -> bool {
-    Command::new("which")
-        .arg("ffprobe")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    Command::new("ffprobe").arg("-version").output().is_ok()
 }
 
 /// Check if ffmpeg is available.
