@@ -3462,11 +3462,14 @@ mod tests {
     #[cfg(feature = "grok-ffi")]
     #[test]
     fn a_cancel_releases_a_producer_blocked_on_the_full_queue() {
-        // well past the queue capacity plus one frame per encoder thread
-        const CANCEL_AT_FRAME: u64 = 200;
+        // encode_pipeline queues at most 32 frames
+        const FRAMES_PAST_THE_QUEUE: usize = 40;
         const RETURN_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
         const STALL: std::time::Duration = std::time::Duration::from_millis(500);
         const FRAME_BYTES: usize = 2048 * 1080 * 6;
+        let params = CompressParams::default();
+        let cancel_at_frame =
+            (FRAMES_PAST_THE_QUEUE + encode_thread_count(params.encode_threads)) as u64;
         let dir = tempfile::tempdir().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let produced = Arc::new(AtomicU64::new(0));
@@ -3479,7 +3482,7 @@ mod tests {
             let phase_clocks = Arc::new(PhaseClocks::default());
             let result = encode_pipeline(
                 &output_dir,
-                &CompressParams::default(),
+                &params,
                 u64::MAX,
                 &pipeline_cancel,
                 &phase_clocks,
@@ -3505,7 +3508,7 @@ mod tests {
         let mut last_change = started;
         loop {
             let n = produced.load(Ordering::Relaxed);
-            if n >= CANCEL_AT_FRAME {
+            if n >= cancel_at_frame {
                 break;
             }
             if n != last {
