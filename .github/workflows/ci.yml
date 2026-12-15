@@ -14,11 +14,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            grok-features: async grok-ffi libmpv icc
+            grok-features: async grok-ffi icc
           - os: macos-latest
-            grok-features: async grok-ffi libmpv icc
+            grok-features: async grok-ffi icc
           - os: windows-2022
-            grok-features: async grok-ffi libmpv icc
+            grok-features: async grok-ffi icc
     steps:
       - uses: actions/checkout@v4
 
@@ -127,12 +127,6 @@ jobs:
           grk_decompress -h > /dev/null
           xmllint --version
           xmlsec1 --version
-          if [ "$RUNNER_OS" = Windows ]; then
-            # no pkg-config for mpv there, build.rs reads this instead
-            test -n "${MPV_LIB_DIR:-}"
-          else
-            pkg-config --modversion mpv
-          fi
 
       - name: Fetch IAB validation streams
         shell: bash

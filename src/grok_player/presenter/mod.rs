@@ -3,7 +3,7 @@ mod gl;
 use super::{ComposedFrame, RGBA_SAMPLES_PER_PIXEL, RgbaSample, RgbaSamples};
 pub(super) use gl::{GlPresenter, GlSurface};
 
-// the software surface is rgb0, mpv's format, so the fourth byte stays zero
+// the software surface is rgb0, so the fourth byte stays zero
 pub(super) const SOFTWARE_BYTES_PER_PIXEL: usize = 4;
 const COLOUR_BYTES_PER_PIXEL: usize = 3;
 

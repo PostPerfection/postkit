@@ -1,17 +1,17 @@
-//! A package directory to the one mpv source that plays its whole composition.
+//! A package directory to the one source that plays its whole composition.
 //!
 //! Picking a picture MXF by filename or size plays a single reel of a
 //! multi-reel composition. The CPL is the only document that says which track
 //! files belong to the composition, in what order, how much of each one plays
 //! and what the whole thing is called, so resolution goes ASSETMAP → CPL →
-//! picture track files and mpv gets them as one EDL timeline.
+//! picture track files, played as one EDL timeline.
 
 use crate::cpl_xml::read_prefixed_tag;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// The one mpv source that plays a composition, and the title to show for it.
+/// The one source that plays a composition, and the title to show for it.
 #[derive(Debug, PartialEq)]
 pub struct CompositionSource {
     pub uri: String,
@@ -81,11 +81,11 @@ struct SubtitleReference {
     language: Option<String>,
 }
 
-/// The mpv source that plays every reel of the composition in `package_dir`.
+/// The source that plays every reel of the composition in `package_dir`.
 ///
 /// None when the package has no ASSETMAP, no CPL, or a CPL naming no picture,
 /// which leaves the caller on its own single-file fallback.
-pub fn mpv_source(package_dir: &Path) -> Option<CompositionSource> {
+pub fn edl_source(package_dir: &Path) -> Option<CompositionSource> {
     let (segments, title) = read_composition(package_dir);
     let uri = match segments.as_slice() {
         [] => return None,
@@ -95,6 +95,62 @@ pub fn mpv_source(package_dir: &Path) -> Option<CompositionSource> {
         several => edl_uri(several),
     };
     Some(CompositionSource { uri, title })
+}
+
+pub fn find_mxf_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut results = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .is_some_and(|n| n == "__MACOSX" || n.to_string_lossy().starts_with('.'))
+                {
+                    continue;
+                }
+                results.extend(find_mxf_files(&path));
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mxf"))
+            {
+                results.push(path);
+            }
+        }
+    }
+    results
+}
+
+pub fn package_source(directory: &Path) -> Result<CompositionSource, String> {
+    if !directory.is_dir() {
+        return Err(format!("Not a directory: {}", directory.display()));
+    }
+    if let Some(composition) = edl_source(directory) {
+        return Ok(composition);
+    }
+    Ok(CompositionSource {
+        uri: pick_picture_mxf(directory)?.display().to_string(),
+        title: None,
+    })
+}
+
+/// The picture track of a package whose composition could not be resolved, by
+/// the `pic` naming convention DCP and IMP writers follow, falling back to the
+/// largest MXF when nothing declares itself.
+pub fn pick_picture_mxf(directory: &std::path::Path) -> Result<PathBuf, String> {
+    let mut candidates = find_mxf_files(directory);
+    if candidates.is_empty() {
+        return Err("No MXF files found in directory".to_string());
+    }
+    if let Some(picture) = candidates.iter().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains("pic"))
+    }) {
+        return Ok(picture.clone());
+    }
+    candidates.sort_by_key(|path| std::cmp::Reverse(path.metadata().map(|m| m.len()).unwrap_or(0)));
+    Ok(candidates.remove(0))
 }
 
 /// Every picture track file the composition names, in composition order, with
@@ -634,8 +690,9 @@ fn seconds_per_edit_unit(edit_rate: &str) -> Option<f64> {
     (numerator > 0.0).then_some(denominator / numerator)
 }
 
-/// mpv's inline EDL URI (DOCS/edl-mpv.rst): one segment per file, separated by
-/// `;`, played as a single virtual timeline. Every path is length-prefixed as
+/// mpv's inline EDL URI format (DOCS/edl-mpv.rst), which g2g-player's edlsrc
+/// reads: one segment per file, separated by `;`, played as a single virtual
+/// timeline. Every path is length-prefixed as
 /// `%<bytes>%<path>` because a bare value may not hold `,`, `;`, newline or `!`.
 /// A trimmed reel adds the positional `,start,length` in seconds.
 pub(crate) fn edl_uri(segments: &[PictureSegment]) -> String {
@@ -677,7 +734,7 @@ mod tests {
     }
 
     fn source_uri(package_dir: &Path) -> Option<String> {
-        mpv_source(package_dir).map(|source| source.uri)
+        edl_source(package_dir).map(|source| source.uri)
     }
 
     fn whole_files(paths: &[&str]) -> Vec<PictureSegment> {
@@ -1360,7 +1417,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            mpv_source(dir.path()).unwrap().title,
+            edl_source(dir.path()).unwrap().title,
             Some("Feature".to_string())
         );
     }

@@ -839,7 +839,7 @@ impl Scheduler {
         if self.timeline.is_none() {
             return;
         }
-        // play on the last frame starts over, mpv's keep-open behaviour, or goes on to the queued source
+        // play on the last frame starts over, or goes on to the queued source
         if self.eof && self.queued.is_some() {
             self.hand_off();
         } else if self.eof {

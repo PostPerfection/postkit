@@ -510,11 +510,11 @@ fn a_multi_reel_package_plays_every_reel_with_the_trims_the_cpl_states() {
     )
     .unwrap();
 
-    // the exposed segments and the EDL mpv gets have to name the same spans
+    // the exposed segments and the EDL g2g gets have to name the same spans
     let (segments, title) = composition_timeline::read_composition(directory.path());
     assert_eq!(title.as_deref(), Some(TITLE));
     assert_eq!(segments.len(), REELS.len());
-    let edl = composition_timeline::mpv_source(directory.path())
+    let edl = composition_timeline::edl_source(directory.path())
         .expect("the package resolves to a source")
         .uri;
     for (segment, (name, _, frames, played)) in segments.iter().zip(REELS) {

@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use postkit::composited_preview::{
-    PreviewRenderProgress, preview_fit, render_grok_preview_stretches, render_mpv_preview_stretches,
+    PreviewRenderProgress, preview_fit, render_edl_preview_stretches, render_grok_preview_stretches,
 };
 use postkit::encode::{FrameRate, SourceColour};
 use postkit::j2k::{ImfProfile, imf_levels, imf_rsiz};
@@ -18,7 +18,8 @@ use postkit::still::{StillHold, build_still_frames};
 use postkit::subtitle_formats::ass::parse_ass;
 use postkit::timeline::{
     Clip, ClipSound, JOINED_SUBTITLE_FILE, RenderedStretch, SoundTrack, SourceLength,
-    TIMELINE_FORMAT_VERSION, Timeline, join_subtitles, mpv_edl_uri, probe_source, render_sound,
+    TIMELINE_FORMAT_VERSION, Timeline, join_subtitles, probe_source, render_sound,
+    timeline_edl_uri,
 };
 use postkit::wav_io::WavReader;
 
@@ -1157,13 +1158,13 @@ fn not_cancelled() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
-fn render_for_mpv(
+fn render_for_edl(
     timeline: &Timeline,
     options: &EncodeRunOptions,
     cache: &Path,
 ) -> (Vec<RenderedStretch>, Vec<PreviewRenderProgress>) {
     let progress = Mutex::new(Vec::new());
-    let rendered = render_mpv_preview_stretches(
+    let rendered = render_edl_preview_stretches(
         timeline,
         options,
         cache,
@@ -1211,11 +1212,11 @@ fn rendered_frame_count(path: &Path) -> u64 {
     }
 }
 
-// renders the timeline for mpv and checks its EDL against `expected`, one entry a picture segment
+// renders the timeline for the edl source and checks its EDL against `expected`, one entry a picture segment
 fn assert_stretch_edl(directory: &Path, clips: Vec<Clip>, expected: &[(Played, u64, u64)]) {
     let timeline = preview_timeline(clips);
-    let (rendered, _) = render_for_mpv(&timeline, &compositing_options(), &directory.join("cache"));
-    let uri = mpv_edl_uri(
+    let (rendered, _) = render_for_edl(&timeline, &compositing_options(), &directory.join("cache"));
+    let uri = timeline_edl_uri(
         &timeline,
         Some(Path::new(PREVIEW_SOUND)),
         Some(Path::new(PREVIEW_BLACK)),
@@ -1242,7 +1243,7 @@ fn assert_stretch_edl(directory: &Path, clips: Vec<Clip>, expected: &[(Played, u
     assert_eq!(played, expected, "{uri}");
     let played_frames: u64 = pictures.iter().map(|(_, _, frames)| frames).sum();
     assert_eq!(played_frames, timeline.total_frames());
-    let unrendered = mpv_edl_uri(
+    let unrendered = timeline_edl_uri(
         &timeline,
         Some(Path::new(PREVIEW_SOUND)),
         Some(Path::new(PREVIEW_BLACK)),
@@ -1440,12 +1441,12 @@ fn an_image_sequence_on_layer_0_renders_with_nothing_above_it() {
 }
 
 fn preview_refusals(timeline: &Timeline, options: &EncodeRunOptions, cache: &Path) -> String {
-    let mpv = render_mpv_preview_stretches(timeline, options, cache, &not_cancelled(), |_| {})
-        .expect_err("the mpv preview has to be refused");
+    let edl = render_edl_preview_stretches(timeline, options, cache, &not_cancelled(), |_| {})
+        .expect_err("the edl preview has to be refused");
     let grok = render_grok_preview_stretches(timeline, options, cache, &not_cancelled(), |_| {})
         .expect_err("the grok preview has to be refused");
-    assert_eq!(mpv, grok);
-    mpv
+    assert_eq!(edl, grok);
+    edl
 }
 
 #[test]
@@ -1566,9 +1567,9 @@ fn a_second_render_of_the_same_timeline_renders_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let timeline = preview_timeline(two_overlay_clips(directory.path()));
     let cache = directory.path().join("cache");
-    let (first, progress) = render_for_mpv(&timeline, &compositing_options(), &cache);
+    let (first, progress) = render_for_edl(&timeline, &compositing_options(), &cache);
     assert_eq!(rendered_frames(&progress), 16);
-    let (second, progress) = render_for_mpv(&timeline, &compositing_options(), &cache);
+    let (second, progress) = render_for_edl(&timeline, &compositing_options(), &cache);
     assert_eq!(second, first);
     assert!(progress.is_empty(), "{progress:?}");
     assert_eq!(cache_entries(&cache).len(), 2);
@@ -1579,7 +1580,7 @@ fn changing_one_overlay_renders_only_its_stretches_again() {
     let directory = tempfile::tempdir().unwrap();
     let clips = two_overlay_clips(directory.path());
     let cache = directory.path().join("cache");
-    let (first, _) = render_for_mpv(
+    let (first, _) = render_for_edl(
         &preview_timeline(clips.clone()),
         &compositing_options(),
         &cache,
@@ -1590,7 +1591,7 @@ fn changing_one_overlay_renders_only_its_stretches_again() {
     let mut faded = clips.clone();
     faded[1].opacity = 0.5;
     let (rendered, progress) =
-        render_for_mpv(&preview_timeline(faded), &compositing_options(), &cache);
+        render_for_edl(&preview_timeline(faded), &compositing_options(), &cache);
     assert_eq!(rendered_frames(&progress), 8, "the opacity");
     assert_ne!(path_of(&rendered, 8..16), card_stretch);
     assert_eq!(path_of(&rendered, 24..32), half_red_stretch);
@@ -1598,14 +1599,14 @@ fn changing_one_overlay_renders_only_its_stretches_again() {
     let mut moved = clips.clone();
     moved[1].start = 4;
     let (rendered, progress) =
-        render_for_mpv(&preview_timeline(moved), &compositing_options(), &cache);
+        render_for_edl(&preview_timeline(moved), &compositing_options(), &cache);
     assert_eq!(rendered_frames(&progress), 8, "the start");
     assert_eq!(path_of(&rendered, 24..32), half_red_stretch);
 
     let lime = lime_card(directory.path());
     std::fs::copy(&lime, &clips[1].picture).unwrap();
     let (rendered, progress) =
-        render_for_mpv(&preview_timeline(clips), &compositing_options(), &cache);
+        render_for_edl(&preview_timeline(clips), &compositing_options(), &cache);
     assert_eq!(rendered_frames(&progress), 8, "the file");
     assert_ne!(path_of(&rendered, 8..16), card_stretch);
     assert_eq!(path_of(&rendered, 24..32), half_red_stretch);
@@ -1617,7 +1618,7 @@ fn a_cancelled_render_keeps_the_stretches_it_finished_and_nothing_part_written()
     let timeline = preview_timeline(two_overlay_clips(directory.path()));
     let cache = directory.path().join("cache");
     let cancel = not_cancelled();
-    let cancelled = render_mpv_preview_stretches(
+    let cancelled = render_edl_preview_stretches(
         &timeline,
         &compositing_options(),
         &cache,
@@ -1632,7 +1633,7 @@ fn a_cancelled_render_keeps_the_stretches_it_finished_and_nothing_part_written()
     let left = cache_entries(&cache);
     assert_eq!(left.len(), 1, "{left:?}");
 
-    let (rendered, progress) = render_for_mpv(&timeline, &compositing_options(), &cache);
+    let (rendered, progress) = render_for_edl(&timeline, &compositing_options(), &cache);
     assert_eq!(rendered_frames(&progress), 8);
     assert_eq!(
         path_of(&rendered, 8..16)
@@ -1649,7 +1650,7 @@ fn a_load_deletes_the_renders_the_timeline_no_longer_uses_and_keeps_the_rest() {
     let directory = tempfile::tempdir().unwrap();
     let mut clips = two_overlay_clips(directory.path());
     let cache = directory.path().join("cache");
-    let (first, _) = render_for_mpv(
+    let (first, _) = render_for_edl(
         &preview_timeline(clips.clone()),
         &compositing_options(),
         &cache,
@@ -1658,7 +1659,7 @@ fn a_load_deletes_the_renders_the_timeline_no_longer_uses_and_keeps_the_rest() {
 
     clips.remove(1);
     let (rendered, progress) =
-        render_for_mpv(&preview_timeline(clips), &compositing_options(), &cache);
+        render_for_edl(&preview_timeline(clips), &compositing_options(), &cache);
     assert!(progress.is_empty(), "{progress:?}");
     assert_eq!(rendered, vec![first[1].clone()]);
     assert!(!first[0].path.exists());
@@ -1753,10 +1754,10 @@ const LIME_AT_HALF_OPACITY_OVER_BLUE: [i32; 3] = [0, 32768, 32767];
 const JPEG_TOLERANCE: i32 = 1 << 11;
 
 #[test]
-fn an_mpv_preview_decodes_to_the_composite_at_half_a_4k_raster() {
+fn an_edl_preview_decodes_to_the_composite_at_half_a_4k_raster() {
     let directory = tempfile::tempdir().unwrap();
     let timeline = alpha_card_over_a_gap_and_blue(directory.path());
-    let (rendered, _) = render_for_mpv(
+    let (rendered, _) = render_for_edl(
         &timeline,
         &options_fitted_to_4k(),
         &directory.path().join("cache"),

@@ -52,7 +52,7 @@ pub struct PreviewRenderProgress {
     pub total_frames: u64,
 }
 
-pub fn render_mpv_preview_stretches(
+pub fn render_edl_preview_stretches(
     timeline: &Timeline,
     options: &EncodeRunOptions,
     cache_dir: &Path,
@@ -497,7 +497,7 @@ fn write_mjpeg(
     Ok(output)
 }
 
-// mpv and ffmpeg read every JPEG as BT.601 full range, whatever the container says
+// ffmpeg reads every JPEG as BT.601 full range, whatever the container says
 fn start_mjpeg_writer(
     output: &Path,
     width: u32,

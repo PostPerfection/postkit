@@ -41,7 +41,6 @@ Written in Rust. MXF wrapping uses [asdcplib-rs](https://github.com/PostPerfecti
 | `mca` | SMPTE ST 377-4 Multi-Channel Audio label generation |
 | `metadata_edit` | CPL/OPL metadata editor |
 | `mid_side` | Mid-side stereo decode (M/S to L/R) in interleaved multi-channel buffers |
-| `mpv` | mpv IPC player integration for preview |
 | `mxf_wrap` | MXF track file wrapping (picture, stereoscopic 3D, audio, Atmos); optional AES-128 essence encryption, MCA labels, HDR/WCG metadata |
 | `atmos_sync` | the ST 430-14 sync signal on channel 14 of the main sound that a cinema processor locks an Atmos track to, written by the sound wrap and read back by `decode_atmos_sync_frame` |
 | `otioz_import` | OpenTimelineIO zip bundle import |
@@ -78,20 +77,19 @@ cargo build --release
 cargo test
 ```
 
-Cargo features: `grok-ffi` (J2K encoder), `libmpv` (embedded player), `async`
+Cargo features: `grok-ffi` (J2K encoder), `async`
 (tokio), `icc` (monitor-ICC display path in `preview`/`colour` and
 `GrokPlayer::set_display_profile`, matrix-shaper RGB display profiles only, links
 the system liblcms2 or builds the copy lcms2-sys bundles).
 All off by default, except `ffmpeg` (in-process video decode).
 
 The `ffmpeg` feature links the FFmpeg 9.1 LGPL libraries through ffmpeg-next
-9, and the `libmpv` feature links libmpv. Both come from one
+9, from a
 [PostPerfection/ffmpeg-mpv-builds](https://github.com/PostPerfection/ffmpeg-mpv-builds)
 release. Unpack the archive for the platform and point the build at it the way
 its setup action does: on Linux and macOS put its `lib/pkgconfig` first on
 `PKG_CONFIG_PATH` and its `lib` on `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH`, on
-Windows set `FFMPEG_DIR` to the unpacked directory and `MPV_LIB_DIR` to its
-`lib`, and put its `bin` on `PATH`. bindgen needs libclang. CI installs v2.0.0
+Windows set `FFMPEG_DIR` to the unpacked directory and put its `bin` on `PATH`. bindgen needs libclang. CI installs v2.0.0
 with `PostPerfection/ffmpeg-mpv-builds@v2.0.0`. On a box with a distro FFmpeg,
 set `FFMPEG_DIR` on Linux and macOS too, so `$FFMPEG_DIR/lib` goes first on the
 link path. postkit refuses libraries whose major versions differ from its

@@ -71,7 +71,7 @@ fn texture_source(samples: &RgbaSamples) -> (TextureFormat, *const c_void) {
     }
 }
 
-// flip_y follows mpv: true puts the first texture row, the picture's top, at gl's top
+// flip_y true puts the first texture row, the picture's top, at gl's top
 const QUAD: [f32; 16] = [
     -1.0, 1.0, 0.0, 0.0, // top left
     -1.0, -1.0, 0.0, 1.0, // bottom left

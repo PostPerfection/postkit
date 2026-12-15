@@ -795,7 +795,7 @@ fn outside_rendered(frames: Range<u64>, rendered: &[RenderedStretch]) -> Vec<Ran
     parts
 }
 
-pub fn mpv_edl_uri(
+pub fn timeline_edl_uri(
     timeline: &Timeline,
     sound: Option<&Path>,
     black: Option<&Path>,
@@ -1366,12 +1366,12 @@ mod tests {
             clip(Path::new("/media/c.mov"), 24, 0, 48, ClipSound::None),
         ]);
         assert_eq!(
-            mpv_edl_uri(&timeline, Some(Path::new("/work/sound.wav")), None, &[]).unwrap(),
+            timeline_edl_uri(&timeline, Some(Path::new("/work/sound.wav")), None, &[]).unwrap(),
             "edl://%14%/media/a,b.mov,0.5,1;%12%/media/c.mov,0,2;!new_stream;!no_clip;\
              %15%/work/sound.wav,0,3"
         );
         assert_eq!(
-            mpv_edl_uri(&timeline, None, None, &[]).unwrap(),
+            timeline_edl_uri(&timeline, None, None, &[]).unwrap(),
             "edl://%14%/media/a,b.mov,0.5,1;%12%/media/c.mov,0,2"
         );
     }
@@ -1667,7 +1667,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            mpv_edl_uri(&timeline, None, None, &rendered).unwrap(),
+            timeline_edl_uri(&timeline, None, None, &rendered).unwrap(),
             "edl://%12%/media/a.mov,0.5,0.5;%14%/cache/one.mkv,0,0.5;%14%/cache/two.mkv,0,1;\
              %12%/media/c.mov,0,1"
         );
@@ -1684,11 +1684,11 @@ mod tests {
             clip(Path::new("/media/c.mov"), 48, 0, 24, ClipSound::None),
         ]);
         assert_eq!(
-            mpv_edl_uri(&timeline, None, Some(Path::new("/work/black.mkv")), &[]).unwrap(),
+            timeline_edl_uri(&timeline, None, Some(Path::new("/work/black.mkv")), &[]).unwrap(),
             "edl://%12%/media/a.mov,0.5,1;%15%/work/black.mkv,0,1;%12%/media/c.mov,0,1"
         );
         assert_eq!(
-            mpv_edl_uri(&timeline, None, None, &[]).unwrap_err(),
+            timeline_edl_uri(&timeline, None, None, &[]).unwrap_err(),
             "layer 0 has a gap of 24 frames at frame 24, and no black source was rendered for it"
         );
     }

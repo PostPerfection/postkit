@@ -36,7 +36,7 @@ pub use presenter::{
 };
 pub use stereo::StereoOutput;
 
-// the signature libmpv's mpv_opengl_init_params takes, declared here so this player needs no libmpv
+// the GL loader signature the hosts hand to every preview player
 pub type GetProcAddressFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 
 // in and out are composition frames, position 0 is the in frame
@@ -708,7 +708,7 @@ impl GrokPlayer {
         let _ = self.send(Command::SeekAbsolute(seconds));
     }
 
-    // pauses, the way mpv's frame-step does
+    // pauses
     pub fn frame_step(&self) {
         let _ = self.send(Command::Step(1));
     }

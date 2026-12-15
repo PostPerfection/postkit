@@ -84,7 +84,6 @@ grok-ffi = ["dep:grokj2k-sys", "dep:cpal"]
 grok-gpu = ["grok-ffi"]
 flm-exchange = ["dep:rustls", "dep:ureq", "dep:url"]
 icc = ["dep:lcms2"]
-libmpv = []
 tms = ["dep:ssh2", "dep:suppaftp"]
 
 [dev-dependencies]
