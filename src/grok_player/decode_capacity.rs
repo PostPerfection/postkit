@@ -90,7 +90,7 @@ impl DecodeCapacity {
 
     pub fn frames_per_second(&self) -> Option<f64> {
         // one decode per worker, which refilling the lookahead window of two per worker always gives
-        let fewest = self.workers;
+        let fewest = self.workers.min(SAMPLE_WINDOW);
         match self.latest? {
             DecodePath::Cpu => mean(&self.cpu_frame_seconds, fewest)
                 .filter(|seconds| *seconds > 0.0)
@@ -118,6 +118,16 @@ mod tests {
         assert_eq!(capacity.frames_per_second(), None);
         capacity.record_cpu(0, 0.1, 1);
         assert_eq!(capacity.frames_per_second(), Some(40.0));
+    }
+
+    #[test]
+    fn more_workers_than_the_window_holds_still_read() {
+        let workers = SAMPLE_WINDOW + 16;
+        let mut capacity = DecodeCapacity::new(workers);
+        for _ in 0..workers {
+            capacity.record_cpu(0, 0.125, 1);
+        }
+        assert_eq!(capacity.frames_per_second(), Some(workers as f64 * 8.0));
     }
 
     #[test]
