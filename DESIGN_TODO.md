@@ -22,8 +22,8 @@
   OpenGL setup (`init_opengl`, `is_initialized`) goes through the mpv core, a
   load stops mpv first, the preview glue still calls `player.mpv()` for
   `forget_loaded_file`, metadata, overlays and picture filters, the mpv choice of
-  `g2g_chosen` keeps a libmpv path, and `render_software` errors on g2g, which
-  glass2glass's design TODO lists as the g2g-player software render.
+  `g2g_chosen` keeps a libmpv path, and the end-of-file, overlay placement and
+  picture filter tests render through `MpvRenderPlayer` directly.
   Stereoscopic JPEG 2000 plays on mpv (item above). Timelines without JPEG 2000
   already play on g2g through `edl://`. In postkit `mpv_render` with the level
   meter and OSD overlay, `composited_preview` and `timeline` call libmpv, and
