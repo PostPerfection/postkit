@@ -9,11 +9,12 @@
   - Padding on the device, as a measured optimisation. The pad filter runs in
     the in-process graph.
 
-- Remove libmpv from the apps and ffmpeg-mpv-builds (2026-12-14). postkit and
-  guikit no longer use it. The apps' release workflows still check that the
-  bundled libmpv library is present, imfwizard-cli's `preview` still uses
-  `MpvPlayer`, and ffmpeg-mpv-builds still builds mpv, libplacebo, LuaJIT and
-  libdisplay-info. setup-libmpv is archived afterwards.
+- Remove libmpv from ffmpeg-mpv-builds (2026-12-14). No app links it, but
+  ffmpeg-mpv-builds v2.0.0 still builds mpv, libplacebo, LuaJIT and
+  libdisplay-info, so every package still carries libmpv and requires libass.
+  The apps' release workflows check for libass and their READMEs list libmpv
+  in the packages until a v3.0.0 without them is pinned. setup-libmpv is
+  archived afterwards.
 
 - Extract the wizards' progress event into postkit (2026-08-17, proposed, not
   accepted). Both wizards emit the same `PipelineProgress` from their src-tauri
