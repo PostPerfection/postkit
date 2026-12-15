@@ -78,15 +78,6 @@ pub fn has_ffprobe() -> bool {
     Command::new("ffprobe").arg("-version").output().is_ok()
 }
 
-/// Check if ffmpeg is available.
-pub fn has_ffmpeg() -> bool {
-    Command::new("which")
-        .arg("ffmpeg")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 /// Check if a file contains ProRes video.
 pub fn is_prores_file(file: &Path) -> Result<bool, ProResError> {
     if !has_ffprobe() {
