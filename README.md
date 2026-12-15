@@ -89,8 +89,8 @@ The `ffmpeg` feature links the FFmpeg 9.1 LGPL libraries through ffmpeg-next
 release. Unpack the archive for the platform and point the build at it the way
 its setup action does: on Linux and macOS put its `lib/pkgconfig` first on
 `PKG_CONFIG_PATH` and its `lib` on `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH`, on
-Windows set `FFMPEG_DIR` to the unpacked directory and put its `bin` on `PATH`. bindgen needs libclang. CI installs v2.0.0
-with `PostPerfection/ffmpeg-mpv-builds@v2.0.0`. On a box with a distro FFmpeg,
+Windows set `FFMPEG_DIR` to the unpacked directory and put its `bin` on `PATH`. bindgen needs libclang. CI installs v3.0.0
+with `PostPerfection/ffmpeg-mpv-builds@v3.0.0`. On a box with a distro FFmpeg,
 set `FFMPEG_DIR` on Linux and macOS too, so `$FFMPEG_DIR/lib` goes first on the
 link path. postkit refuses libraries whose major versions differ from its
 headers at the first decode.

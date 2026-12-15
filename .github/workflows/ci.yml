@@ -35,9 +35,9 @@ jobs:
           echo "OPENSSL_DIR=$(brew --prefix openssl)" >> $GITHUB_ENV
           echo "CMAKE_PREFIX_PATH=$(brew --prefix xerces-c):$(brew --prefix openssl)" >> $GITHUB_ENV
 
-      - uses: PostPerfection/ffmpeg-mpv-builds@v2.0.0
+      - uses: PostPerfection/ffmpeg-mpv-builds@v3.0.0
         with:
-          release: v2.0.0
+          release: v3.0.0
 
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
