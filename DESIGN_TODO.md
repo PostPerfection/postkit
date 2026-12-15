@@ -19,11 +19,15 @@
   `EssenceType::Jpeg2000Stereo` and `load` refuses it by name, because the mono
   AS-DCP reader cannot read it. Needs asdcplib's stereo reader.
 - Remove libmpv once g2g covers what it still does (2026-12-14). In guikit the
-  OpenGL setup (`init_opengl`, `is_initialized`) goes through the mpv core,
-  `render_software` errors on g2g, `timeline_backend` sends every timeline
-  without JPEG 2000 to `Backend::Mpv`, and stereoscopic JPEG 2000 plays on mpv
-  (item above). In postkit `mpv_render` with the level meter and OSD overlay,
-  `composited_preview` and `timeline` call libmpv. After the move the `libmpv`
+  OpenGL setup (`init_opengl`, `is_initialized`) goes through the mpv core, a
+  load stops mpv first, the preview glue still calls `player.mpv()` for
+  `forget_loaded_file`, metadata, overlays and picture filters, the mpv choice of
+  `g2g_chosen` keeps a libmpv path, and `render_software` errors on g2g, which
+  glass2glass's design TODO lists as the g2g-player software render.
+  Stereoscopic JPEG 2000 plays on mpv (item above). Timelines without JPEG 2000
+  already play on g2g through `edl://`. In postkit `mpv_render` with the level
+  meter and OSD overlay, `composited_preview` and `timeline` call libmpv, and
+  g2g-player has its own level meter and overlays. After the move the `libmpv`
   feature goes, ffmpeg-mpv-builds drops mpv, libplacebo, LuaJIT and
   libdisplay-info and keeps FFmpeg for g2g-player, and the level meter,
   non-blocking render and embedded playback hand pass items close with it.
