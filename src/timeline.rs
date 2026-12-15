@@ -879,12 +879,11 @@ mod tests {
         }
     }
 
-    const WITHOUT_FFPROBE: &str = "POSTKIT_TEST_WITHOUT_FFPROBE";
-
     // windows finds the FFmpeg dlls of the test binary through PATH
     #[cfg(unix)]
     #[test]
     fn a_video_measured_without_ffprobe_names_the_missing_program() {
+        const WITHOUT_FFPROBE: &str = "POSTKIT_TEST_WITHOUT_FFPROBE";
         if std::env::var_os(WITHOUT_FFPROBE).is_some() {
             let directory = tempfile::tempdir().unwrap();
             let video = directory.path().join("clip.mov");
