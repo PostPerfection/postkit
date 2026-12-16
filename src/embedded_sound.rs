@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::process::Command;
 
-const FFPROBE_DEFAULT_DISPOSITION: &str = "1";
+use crate::probe::{ffprobe_json, ffprobe_number};
+
+const FFPROBE_DEFAULT_DISPOSITION: u8 = 1;
 
 #[derive(Debug, PartialEq)]
 pub struct EmbeddedSound {
@@ -17,42 +18,30 @@ struct AudioStream {
 }
 
 pub fn embedded_sound(picture: &Path) -> Result<Option<EmbeddedSound>, String> {
-    let output = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a"])
-        .args([
+    let probed = ffprobe_json(
+        picture,
+        &[
+            "-select_streams",
+            "a",
             "-show_entries",
             "stream=index,channels:stream_disposition=default",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(picture)
-        .output()
-        .map_err(|e| format!("cannot run ffprobe: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "ffprobe cannot read the sound in {}: {}",
-            picture.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let streams = String::from_utf8_lossy(&output.stdout)
-        .lines()
+        ],
+    )?;
+    let streams = probed["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .map(audio_stream)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(sound_of_streams(&streams))
 }
 
-fn audio_stream(line: &str) -> Result<AudioStream, String> {
-    let unreadable = || format!("ffprobe gave an audio stream line {line:?}");
-    let mut fields = line.trim().split(',');
-    let (Some(index), Some(channels), Some(default)) =
-        (fields.next(), fields.next(), fields.next())
-    else {
-        return Err(unreadable());
-    };
+fn audio_stream(stream: &serde_json::Value) -> Result<AudioStream, String> {
+    let unreadable = || format!("ffprobe gave an audio stream {stream}");
+    let default: u8 = ffprobe_number(&stream["disposition"], "default").ok_or_else(unreadable)?;
     Ok(AudioStream {
-        index: index.parse().map_err(|_| unreadable())?,
-        channels: channels.parse().map_err(|_| unreadable())?,
+        index: ffprobe_number(stream, "index").ok_or_else(unreadable)?,
+        channels: ffprobe_number(stream, "channels").ok_or_else(unreadable)?,
         default: default == FFPROBE_DEFAULT_DISPOSITION,
     })
 }

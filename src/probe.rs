@@ -86,6 +86,38 @@ impl PixelFormatInfo {
     }
 }
 
+pub fn ffprobe_json(path: &Path, options: &[&str]) -> Result<serde_json::Value, String> {
+    let output = std::process::Command::new("ffprobe")
+        .args(["-v", "error"])
+        .args(options)
+        // ffprobe's csv and default output repeat a stream that a program or stream group lists
+        .args(["-of", "json"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("cannot run ffprobe: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffprobe could not inspect {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("ffprobe output is not json: {e}"))
+}
+
+pub fn ffprobe_text(section: &serde_json::Value, field: &str) -> Option<String> {
+    let value = match &section[field] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    (value != "N/A").then_some(value)
+}
+
+pub fn ffprobe_number<T: std::str::FromStr>(section: &serde_json::Value, field: &str) -> Option<T> {
+    ffprobe_text(section, field)?.parse().ok()
+}
+
 /// Read the first video stream's pixel format and colour tags. A file ffprobe
 /// cannot read comes back with every field untagged.
 pub fn probe_pixel_format(path: &Path) -> PixelFormatInfo {
@@ -96,116 +128,68 @@ pub(crate) fn probe_pixel_format_with_demuxer(
     path: &Path,
     demuxer_args: &[&str],
 ) -> PixelFormatInfo {
-    let mut info = PixelFormatInfo::default();
-    let output = std::process::Command::new("ffprobe")
-        .args(["-v", "error"])
-        .args(demuxer_args)
-        .args([
+    let options = [
+        demuxer_args,
+        &[
             "-select_streams",
             "v:0",
             "-show_entries",
             "stream=pix_fmt,color_space,color_range,color_transfer,color_primaries",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
-        .arg(path)
-        .output();
-    let Ok(output) = output else {
-        return info;
+        ],
+    ]
+    .concat();
+    let Ok(probed) = ffprobe_json(path, &options) else {
+        return PixelFormatInfo::default();
     };
-    if !output.status.success() {
-        return info;
+    let field = |name| ffprobe_text(&probed["streams"][0], name).unwrap_or_else(untagged);
+    PixelFormatInfo {
+        pix_fmt: field("pix_fmt"),
+        color_space: field("color_space"),
+        color_range: field("color_range"),
+        color_transfer: field("color_transfer"),
+        color_primaries: field("color_primaries"),
     }
-    // ffprobe prints these in its own order rather than the order they were
-    // asked for, so each line is read by its key
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let field = match key.trim() {
-            "pix_fmt" => &mut info.pix_fmt,
-            "color_space" => &mut info.color_space,
-            "color_range" => &mut info.color_range,
-            "color_transfer" => &mut info.color_transfer,
-            "color_primaries" => &mut info.color_primaries,
-            _ => continue,
-        };
-        *field = value.trim().to_string();
-    }
-    info
 }
 
 /// Probe a video file using ffprobe to extract resolution and frame rate.
 pub fn probe_video(path: &Path) -> Option<VideoInfo> {
-    let output = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-select_streams",
-            "v:0",
+    let probed = ffprobe_json(
+        path,
+        &[
             "-show_entries",
-            "stream=r_frame_rate,width,height",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let text = text.trim();
-    // Format: "width,height,num/den"
-    let parts: Vec<&str> = text.split(',').collect();
-    if parts.len() < 3 {
-        return None;
-    }
-
-    let (width, height) =
-        displayed_raster(path, &[], parts[0].parse().ok()?, parts[1].parse().ok()?);
-    let (fps_num, fps_den) = parse_frame_rate(parts[2])?;
-
-    // Check for audio stream
-    let audio_output = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=codec_type",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .ok();
-
-    let has_audio = audio_output
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false);
+            "stream=codec_type,codec_name,bit_rate,r_frame_rate,width,height",
+        ],
+    )
+    .ok()?;
+    let streams = probed["streams"].as_array()?;
+    let first_of = |kind: &str| streams.iter().find(|stream| stream["codec_type"] == kind);
+    let video = first_of("video")?;
+    let (width, height) = displayed_raster(
+        path,
+        &[],
+        ffprobe_number(video, "width")?,
+        ffprobe_number(video, "height")?,
+    );
+    let (fps_num, fps_den) = parse_frame_rate(&ffprobe_text(video, "r_frame_rate")?)?;
 
     let total_frames = frame_count(path, fps_num, fps_den);
 
     let pixel_format = probe_pixel_format(path);
 
     Some(VideoInfo {
-        codec_name: ffprobe_video_field(path, "codec_name", &[]).unwrap_or_else(untagged),
+        codec_name: ffprobe_text(video, "codec_name").unwrap_or_else(untagged),
         width,
         height,
         fps_num,
         fps_den,
-        has_audio,
+        has_audio: first_of("audio").is_some(),
         total_frames,
         pix_fmt: pixel_format.pix_fmt,
         color_space: pixel_format.color_space,
         color_range: pixel_format.color_range,
         color_transfer: pixel_format.color_transfer,
         color_primaries: pixel_format.color_primaries,
-        bit_rate: ffprobe_video_field(path, "bit_rate", &[]).and_then(|value| value.parse().ok()),
+        bit_rate: ffprobe_number(video, "bit_rate"),
     })
 }
 
@@ -241,44 +225,37 @@ pub(crate) fn displayed_raster(
     width: u32,
     height: u32,
 ) -> (u32, u32) {
-    let output = std::process::Command::new("ffprobe")
-        .args(["-v", "error"])
-        .args(demuxer_args)
-        .args([
+    let options = [
+        demuxer_args,
+        &[
             "-select_streams",
             "v:0",
             "-show_entries",
             "stream_side_data=rotation,crop_top,crop_bottom,crop_left,crop_right",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
-        .arg(path)
-        .output();
-    let Ok(output) = output else {
+        ],
+    ]
+    .concat();
+    let Ok(probed) = ffprobe_json(path, &options) else {
         return (width, height);
     };
-    if !output.status.success() {
-        return (width, height);
-    }
-    let mut side_data = DisplaySideData::default();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let crop = match key.trim() {
-            "rotation" => {
-                side_data.rotation_degrees = value.parse().unwrap_or(0);
-                continue;
-            }
-            "crop_top" => &mut side_data.crop_top,
-            "crop_bottom" => &mut side_data.crop_bottom,
-            "crop_left" => &mut side_data.crop_left,
-            "crop_right" => &mut side_data.crop_right,
-            _ => continue,
-        };
-        *crop = value.parse().unwrap_or(0);
-    }
+    let entries = probed["streams"][0]["side_data_list"].as_array();
+    let entries = entries.map(Vec::as_slice).unwrap_or_default();
+    let pixels = |field| {
+        let mut values = entries
+            .iter()
+            .filter_map(|entry| ffprobe_number(entry, field));
+        values.next().unwrap_or(0)
+    };
+    let mut rotations = entries
+        .iter()
+        .filter_map(|entry| ffprobe_number(entry, "rotation"));
+    let side_data = DisplaySideData {
+        crop_top: pixels("crop_top"),
+        crop_bottom: pixels("crop_bottom"),
+        crop_left: pixels("crop_left"),
+        crop_right: pixels("crop_right"),
+        rotation_degrees: rotations.next().unwrap_or(0),
+    };
     side_data.applied_to(width, height)
 }
 
@@ -308,29 +285,14 @@ pub(crate) fn frames_in(duration: f64, fps_num: u32, fps_den: u32) -> u32 {
     (duration * fps_num as f64 / fps_den as f64).round() as u32
 }
 
-/// One field of the first video stream, `None` when ffprobe prints nothing
-/// usable for it (`N/A` included).
-fn ffprobe_video_field(path: &Path, field: &str, extra_args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("ffprobe")
-        .args(["-v", "quiet", "-select_streams", "v:0"])
-        .args(extra_args)
-        .args([
-            "-show_entries",
-            &format!("stream={field}"),
-            "-of",
-            "default=nw=1:nk=1",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if value.is_empty() || value == "N/A" {
-        return None;
-    }
-    Some(value)
+pub(crate) fn ffprobe_video_field(path: &Path, field: &str, options: &[&str]) -> Option<String> {
+    let entries = format!("stream={field}");
+    let options = [
+        options,
+        &["-select_streams", "v:0", "-show_entries", &entries],
+    ]
+    .concat();
+    ffprobe_text(&ffprobe_json(path, &options).ok()?["streams"][0], field)
 }
 
 #[cfg(test)]
@@ -553,6 +515,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let info = probe_video(&clip(dir.path(), "codec.mp4", "yuv420p", &[])).unwrap();
         assert_eq!(info.codec_name, "h264");
+    }
+
+    #[test]
+    fn a_transport_stream_probes_like_the_video_it_was_remuxed_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = clip(dir.path(), "source.mp4", "yuv420p", &[]);
+        let transport_stream = remuxed(dir.path(), &source, "source.ts", &[]);
+        let info = probe_video(&transport_stream).unwrap();
+        assert_eq!(info.codec_name, "h264");
+        assert_eq!((info.width, info.height), (64, 48));
+        assert_eq!((info.fps_num, info.fps_den), (24, 1));
+        assert_eq!(info.total_frames, 4);
+        assert_eq!(crate::preview::read_frame_rate(&transport_stream), 24.0);
     }
 
     #[test]

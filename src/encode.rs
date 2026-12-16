@@ -1,4 +1,5 @@
 use crate::grok_encoder::SampleOrder;
+use crate::probe::{ffprobe_json, ffprobe_number, ffprobe_video_field};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -833,60 +834,32 @@ pub fn probe_decode_source(input: &Path, source: DecodeSource) -> (u32, u32, u64
     }
 
     let demuxer = source.demuxer_args();
-    let dim_output = std::process::Command::new("ffprobe")
-        .args(["-v", "error"])
-        .args(demuxer)
-        .args([
+    let options = [
+        demuxer,
+        &[
             "-select_streams",
             "v:0",
             "-show_entries",
             "stream=width,height",
-            "-of",
-            "csv=p=0:s=x",
-        ])
-        .arg(input)
-        .output();
-
-    let (width, height) = match dim_output {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let parts: Vec<&str> = s.split('x').collect();
-            if parts.len() == 2 {
-                crate::probe::displayed_raster(
-                    input,
-                    demuxer,
-                    parts[0].parse().unwrap_or(0),
-                    parts[1].parse().unwrap_or(0),
-                )
-            } else {
-                (0, 0)
-            }
+        ],
+    ]
+    .concat();
+    let probed = ffprobe_json(input, &options).unwrap_or_default();
+    let stream = &probed["streams"][0];
+    let (width, height) = match (
+        ffprobe_number(stream, "width"),
+        ffprobe_number(stream, "height"),
+    ) {
+        (Some(width), Some(height)) => {
+            crate::probe::displayed_raster(input, demuxer, width, height)
         }
         _ => (0, 0),
     };
 
-    let count_output = std::process::Command::new("ffprobe")
-        .args(["-v", "error"])
-        .args(demuxer)
-        .args([
-            "-select_streams",
-            "v:0",
-            "-count_packets",
-            "-show_entries",
-            "stream=nb_read_packets",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(input)
-        .output();
-
-    let frame_count = match count_output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0),
-        _ => 0,
-    };
+    let count_packets = [demuxer, &["-count_packets"]].concat();
+    let frame_count = ffprobe_video_field(input, "nb_read_packets", &count_packets)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
 
     (width, height, frame_count)
 }

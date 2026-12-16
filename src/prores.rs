@@ -6,6 +6,8 @@ use std::process::Command;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::probe::{ffprobe_json, ffprobe_text};
+
 #[derive(Debug, Error)]
 pub enum ProResError {
     #[error("Input file not found: {0}")]
@@ -78,28 +80,20 @@ pub fn has_ffprobe() -> bool {
     Command::new("ffprobe").arg("-version").output().is_ok()
 }
 
+fn first_video_stream(file: &Path, entries: &str) -> Result<serde_json::Value, ProResError> {
+    let mut probed = ffprobe_json(file, &["-select_streams", "v:0", "-show_entries", entries])
+        .map_err(std::io::Error::other)?;
+    Ok(probed["streams"][0].take())
+}
+
 /// Check if a file contains ProRes video.
 pub fn is_prores_file(file: &Path) -> Result<bool, ProResError> {
     if !has_ffprobe() {
         return Err(ProResError::FfprobeNotFound);
     }
 
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(file)
-        .output()?;
-
-    let codec = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(codec == "prores")
+    let video = first_video_stream(file, "stream=codec_name")?;
+    Ok(ffprobe_text(&video, "codec_name").as_deref() == Some("prores"))
 }
 
 /// Detect the ProRes profile of a file.
@@ -108,22 +102,10 @@ pub fn detect_prores_profile(file: &Path) -> Result<ProResProfile, ProResError> 
         return Err(ProResError::FfprobeNotFound);
     }
 
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=profile",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(file)
-        .output()?;
-
-    let profile_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(parse_profile(&profile_str))
+    let video = first_video_stream(file, "stream=profile")?;
+    Ok(parse_profile(
+        &ffprobe_text(&video, "profile").unwrap_or_default(),
+    ))
 }
 
 fn parse_profile(s: &str) -> ProResProfile {

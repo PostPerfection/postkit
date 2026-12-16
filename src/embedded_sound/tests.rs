@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use super::*;
 
 fn stream(index: usize, channels: u16, default: bool) -> AudioStream {
@@ -115,5 +117,32 @@ fn one_track_with_no_filters_maps_the_stream_itself() {
             "-map",
             "[sound]"
         ]
+    );
+}
+
+#[test]
+fn one_mono_track_of_a_transport_stream_stays_mono() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = dir.path().join("mono.ts");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=64x48:rate=24:duration=1")
+        .args(["-f", "lavfi", "-i"])
+        .arg("sine=sample_rate=48000:duration=1")
+        .args(["-c:v", "libx264", "-c:a", "mp2"])
+        .arg(&picture)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    assert_eq!(
+        embedded_sound(&picture).unwrap(),
+        Some(EmbeddedSound {
+            stream_indexes: vec![1],
+            channels: 1,
+        })
     );
 }

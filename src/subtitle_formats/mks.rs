@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::text::decode_subtitle_text;
 use super::{ParsedCues, SubtitleError, ass, srt};
+use crate::probe::{ffprobe_json, ffprobe_text};
 
 /// A subtitle stream in the container (subtitle-relative index + codec name).
 #[derive(Debug, Clone)]
@@ -21,32 +22,19 @@ pub struct SubStream {
 
 /// List subtitle streams in a Matroska/MKS container via ffprobe.
 pub fn list_subtitle_streams(path: &Path) -> Result<Vec<SubStream>, SubtitleError> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "s",
-            "-show_entries",
-            "stream=codec_name",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| SubtitleError::Ffmpeg(format!("ffprobe not runnable: {e}")))?;
-    if !out.status.success() {
-        return Err(SubtitleError::Ffmpeg(
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
-    }
-    let streams: Vec<SubStream> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
+    let probed = ffprobe_json(
+        path,
+        &["-select_streams", "s", "-show_entries", "stream=codec_name"],
+    )
+    .map_err(SubtitleError::Ffmpeg)?;
+    let streams: Vec<SubStream> = probed["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .enumerate()
-        .map(|(i, l)| SubStream {
-            index: i,
-            codec: l.trim().to_string(),
+        .map(|(index, stream)| SubStream {
+            index,
+            codec: ffprobe_text(stream, "codec_name").unwrap_or_default(),
         })
         .collect();
     if streams.is_empty() {

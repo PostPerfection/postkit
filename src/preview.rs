@@ -27,6 +27,8 @@
 //! projector-grade player: each frame decodes on the CPU and a range plays
 //! back from a colour-managed intermediate, so speed is not the point.
 
+use crate::probe::ffprobe_video_field;
+use crate::timecode::parse_frame_rate;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -79,33 +81,12 @@ pub struct FrameInfo {
 /// Read the video frame rate via ffprobe, falling back to 24 fps when it can't
 /// be determined.
 pub fn read_frame_rate(input: &Path) -> f64 {
-    let output = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=r_frame_rate",
-            "-of",
-            "default=nokey=1:noprint_wrappers=1",
-        ])
-        .arg(input)
-        .output();
-
-    let Ok(output) = output else {
-        return 24.0;
-    };
-    let s = String::from_utf8_lossy(&output.stdout);
-    let s = s.trim();
-    let fps = if let Some((num, den)) = s.split_once('/') {
-        let n: f64 = num.parse().unwrap_or(0.0);
-        let d: f64 = den.parse().unwrap_or(0.0);
-        if d > 0.0 { n / d } else { 0.0 }
-    } else {
-        s.parse().unwrap_or(0.0)
-    };
-    if fps > 0.0 { fps } else { 24.0 }
+    ffprobe_video_field(input, "r_frame_rate", &[])
+        .and_then(|rate| parse_frame_rate(&rate))
+        .filter(|(numerator, denominator)| *numerator > 0 && *denominator > 0)
+        .map_or(24.0, |(numerator, denominator)| {
+            f64::from(numerator) / f64::from(denominator)
+        })
 }
 
 /// Extract a single frame as an image (thumbnail/QC).

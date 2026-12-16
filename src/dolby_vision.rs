@@ -1,3 +1,4 @@
+use crate::probe::{ffprobe_json, ffprobe_text};
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::extension_metadata::blocks::{ExtMetadataBlock, ExtMetadataBlockLevel6};
 use dolby_vision::rpu::vdr_dm_data::VdrDmData;
@@ -711,30 +712,16 @@ fn pq_code_to_nits(code: u16) -> f32 {
 }
 
 fn video_codec_name(path: &Path) -> Result<String, String> {
-    let out = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
+    let probed = ffprobe_json(
+        path,
+        &[
             "-select_streams",
             "v:0",
             "-show_entries",
             "stream=codec_name",
-            "-of",
-            "default=nw=1:nk=1",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
-
-    if !out.status.success() {
-        return Err(format!(
-            "ffprobe failed on {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        ],
+    )?;
+    Ok(ffprobe_text(&probed["streams"][0], "codec_name").unwrap_or_default())
 }
 
 fn demux_annex_b(path: &Path) -> Result<Vec<u8>, String> {
