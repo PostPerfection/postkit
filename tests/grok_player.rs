@@ -774,6 +774,7 @@ fn a_presentation_change_while_paused_redraws_the_still_frame() {
             ..PictureMasks::default()
         },
         scaling: PictureScaling::Fill,
+        ..PresentationSettings::default()
     });
     wait_until("the presentation change asked for a redraw", || {
         player.wants_redraw()

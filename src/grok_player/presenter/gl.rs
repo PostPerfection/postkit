@@ -400,7 +400,7 @@ impl GlPresenter {
             height as u32,
             frame.width,
             frame.height,
-            settings.scaling,
+            settings,
         ) else {
             return Ok(None);
         };

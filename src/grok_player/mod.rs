@@ -32,7 +32,7 @@ pub use audio::{
 pub use compositor::SubtitlePresentation;
 pub use presenter::{
     MAXIMUM_BRIGHTNESS, MINIMUM_BRIGHTNESS, PictureMasks, PictureRectangle, PictureScaling,
-    PresentationSettings,
+    PresentationSettings, ScreenShape,
 };
 pub use stereo::StereoOutput;
 
@@ -580,7 +580,7 @@ impl GrokPlayer {
             surface_height,
             frame.width,
             frame.height,
-            self.shared.presentation().scaling,
+            &self.shared.presentation(),
         )?;
         Some(placement.rectangle)
     }

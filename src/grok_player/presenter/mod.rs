@@ -1,5 +1,7 @@
 mod gl;
 
+use serde::{Deserialize, Serialize};
+
 use super::{ComposedFrame, RGBA_SAMPLES_PER_PIXEL, RgbaSample, RgbaSamples};
 pub(super) use gl::{GlPresenter, GlSurface};
 
@@ -26,6 +28,20 @@ pub enum PictureScaling {
     Native,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenShape {
+    // the screen shows the whole output
+    #[default]
+    Output,
+    // constant height scope screens show only a centred 2.39:1 band of a wider output
+    Scope,
+}
+
+// the DCI scope container, 2.39:1
+const SCOPE_WIDTH: u32 = 2048;
+const SCOPE_HEIGHT: u32 = 858;
+
 // black bands over the picture's edges, in fractions of the picture's width and height
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PictureMasks {
@@ -41,6 +57,7 @@ pub struct PresentationSettings {
     pub brightness: f32,
     pub masks: PictureMasks,
     pub scaling: PictureScaling,
+    pub screen: ScreenShape,
 }
 
 impl Default for PresentationSettings {
@@ -49,6 +66,7 @@ impl Default for PresentationSettings {
             brightness: DEFAULT_BRIGHTNESS,
             masks: PictureMasks::default(),
             scaling: PictureScaling::default(),
+            screen: ScreenShape::default(),
         }
     }
 }
@@ -67,6 +85,7 @@ impl PresentationSettings {
                 right: mask(self.masks.right),
             },
             scaling: self.scaling,
+            screen: self.screen,
         }
     }
 
@@ -138,17 +157,13 @@ fn place_axis(surface: u32, picture: u32, scale: f64) -> AxisPlacement {
     }
 }
 
-// the gl path and the software path both draw into this
-pub(super) fn picture_placement(
+fn place_picture(
     surface_width: u32,
     surface_height: u32,
     picture_width: u32,
     picture_height: u32,
     scaling: PictureScaling,
-) -> Option<PicturePlacement> {
-    if surface_width == 0 || surface_height == 0 || picture_width == 0 || picture_height == 0 {
-        return None;
-    }
+) -> PicturePlacement {
     let width_scale = f64::from(surface_width) / f64::from(picture_width);
     let height_scale = f64::from(surface_height) / f64::from(picture_height);
     let scale = match scaling {
@@ -158,7 +173,7 @@ pub(super) fn picture_placement(
     };
     let horizontal = place_axis(surface_width, picture_width, scale);
     let vertical = place_axis(surface_height, picture_height, scale);
-    Some(PicturePlacement {
+    PicturePlacement {
         rectangle: PictureRectangle {
             x: horizontal.offset,
             y: vertical.offset,
@@ -167,6 +182,52 @@ pub(super) fn picture_placement(
         },
         horizontal: horizontal.span,
         vertical: vertical.span,
+    }
+}
+
+// the gl path and the software path both draw into this
+pub(super) fn picture_placement(
+    surface_width: u32,
+    surface_height: u32,
+    picture_width: u32,
+    picture_height: u32,
+    settings: &PresentationSettings,
+) -> Option<PicturePlacement> {
+    if surface_width == 0 || surface_height == 0 || picture_width == 0 || picture_height == 0 {
+        return None;
+    }
+    let screen = match settings.screen {
+        ScreenShape::Output => PictureRectangle {
+            x: 0,
+            y: 0,
+            width: surface_width,
+            height: surface_height,
+        },
+        ScreenShape::Scope => {
+            place_picture(
+                surface_width,
+                surface_height,
+                SCOPE_WIDTH,
+                SCOPE_HEIGHT,
+                PictureScaling::Fit,
+            )
+            .rectangle
+        }
+    };
+    let placement = place_picture(
+        screen.width,
+        screen.height,
+        picture_width,
+        picture_height,
+        settings.scaling,
+    );
+    Some(PicturePlacement {
+        rectangle: PictureRectangle {
+            x: screen.x + placement.rectangle.x,
+            y: screen.y + placement.rectangle.y,
+            ..placement.rectangle
+        },
+        ..placement
     })
 }
 
@@ -217,7 +278,7 @@ pub(super) fn draw_software(
         height as u32,
         frame.width,
         frame.height,
-        settings.scaling,
+        settings,
     ) else {
         return Ok(());
     };
@@ -301,7 +362,7 @@ mod tests {
             surface_height,
             picture_width,
             picture_height,
-            PictureScaling::Fit,
+            &PresentationSettings::default(),
         )
         .unwrap();
         assert_eq!(placement.horizontal, WHOLE_PICTURE);
@@ -339,8 +400,8 @@ mod tests {
 
     #[test]
     fn a_surface_with_no_area_has_no_picture_rectangle() {
-        assert!(picture_placement(0, 180, 64, 64, PictureScaling::Fit).is_none());
-        assert!(picture_placement(320, 180, 64, 0, PictureScaling::Fit).is_none());
+        assert!(picture_placement(0, 180, 64, 64, &PresentationSettings::default()).is_none());
+        assert!(picture_placement(320, 180, 64, 0, &PresentationSettings::default()).is_none());
     }
 
     #[test]
@@ -418,7 +479,7 @@ mod tests {
 
     #[test]
     fn fill_covers_the_surface_and_crops_the_overflow_evenly() {
-        let placement = picture_placement(320, 180, 64, 64, PictureScaling::Fill).unwrap();
+        let placement = picture_placement(320, 180, 64, 64, &scaled(PictureScaling::Fill)).unwrap();
         assert_eq!(
             placement.rectangle,
             PictureRectangle {
@@ -440,7 +501,8 @@ mod tests {
 
     #[test]
     fn native_centres_a_smaller_picture_pixel_for_pixel() {
-        let placement = picture_placement(320, 180, 64, 64, PictureScaling::Native).unwrap();
+        let placement =
+            picture_placement(320, 180, 64, 64, &scaled(PictureScaling::Native)).unwrap();
         assert_eq!(
             placement.rectangle,
             PictureRectangle {
@@ -456,7 +518,8 @@ mod tests {
 
     #[test]
     fn native_crops_a_larger_picture_to_its_centre() {
-        let placement = picture_placement(100, 50, 200, 100, PictureScaling::Native).unwrap();
+        let placement =
+            picture_placement(100, 50, 200, 100, &scaled(PictureScaling::Native)).unwrap();
         assert_eq!(
             placement.rectangle,
             PictureRectangle {
@@ -485,6 +548,7 @@ mod tests {
                 right: 0.0,
             },
             scaling: PictureScaling::Fill,
+            screen: ScreenShape::Scope,
         }
         .clamped();
         assert_eq!(settings.brightness, MAXIMUM_BRIGHTNESS);
@@ -595,6 +659,64 @@ mod tests {
                 10, 10, 20, 20, 30, 30, 40, 40, 10, 10, 20, 20, 30, 30, 40, 40
             ]
         );
+    }
+
+    fn on_scope_screen(scaling: PictureScaling) -> PresentationSettings {
+        PresentationSettings {
+            scaling,
+            screen: ScreenShape::Scope,
+            ..PresentationSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_scope_screen_fits_pictures_into_a_centred_band_of_a_wider_output() {
+        let settings = on_scope_screen(PictureScaling::Fit);
+        let scope = picture_placement(320, 180, 2048, 858, &settings).unwrap();
+        assert_eq!(
+            scope.rectangle,
+            PictureRectangle {
+                x: 0,
+                y: 23,
+                width: 320,
+                height: 134
+            }
+        );
+        let flat = picture_placement(320, 180, 1998, 1080, &settings).unwrap();
+        assert_eq!(
+            flat.rectangle,
+            PictureRectangle {
+                x: 36,
+                y: 23,
+                width: 248,
+                height: 134
+            }
+        );
+        assert_eq!(flat.vertical, WHOLE_PICTURE);
+    }
+
+    #[test]
+    fn fill_on_a_scope_screen_crops_the_picture_to_the_band() {
+        let placement =
+            picture_placement(320, 180, 64, 64, &on_scope_screen(PictureScaling::Fill)).unwrap();
+        assert_eq!(
+            placement.rectangle,
+            PictureRectangle {
+                x: 0,
+                y: 23,
+                width: 320,
+                height: 134
+            }
+        );
+        assert_eq!(placement.horizontal, WHOLE_PICTURE);
+        assert_eq!(placement.vertical.size, 134.0 / 320.0);
+    }
+
+    #[test]
+    fn the_output_outside_the_scope_band_stays_black() {
+        let frame = grey_frame(1, 1, &[90]);
+        let drawn = draw_grey(&frame, 5, 4, on_scope_screen(PictureScaling::Fill));
+        assert_eq!(drawn, [[0; 5], [90; 5], [90; 5], [0; 5]].concat());
     }
 
     #[test]
