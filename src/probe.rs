@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn both_probes_read_the_pixel_aspect_a_widescreen_clip_carries() {
+    fn the_video_probe_reads_the_pixel_aspect_a_widescreen_clip_carries() {
         let dir = tempfile::tempdir().unwrap();
         let widescreen = clip(dir.path(), "wide.mp4", "yuv420p", &["-aspect", "16:9"]);
         let four_by_three = PixelAspect {
@@ -440,6 +440,14 @@ mod tests {
         let info = probe_video(&widescreen).unwrap();
         assert_eq!((info.width, info.height), (64, 48));
         assert_eq!(info.pixel_aspect, four_by_three);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn the_decoder_probe_reads_the_same_raster_as_the_video_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let widescreen = clip(dir.path(), "wide.mp4", "yuv420p", &["-aspect", "16:9"]);
+        let info = probe_video(&widescreen).unwrap();
         let decoded =
             crate::ffmpeg_decode::probe(&widescreen, crate::encode::DecodeSource::Video, None)
                 .unwrap();
