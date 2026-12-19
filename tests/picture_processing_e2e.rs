@@ -6,7 +6,7 @@
 //! detection reads back the bars a clip really has.
 
 use postkit::encode::{DecodeSource, FrameRate};
-use postkit::picture_processing::{Crop, Fit, PictureProcessing, Placement};
+use postkit::picture_processing::{Crop, Fit, PictureProcessing, Placement, SourceRaster};
 use postkit::pipeline::{EncodeRunOptions, PipelineProgress, run_encode_with_options};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -165,7 +165,9 @@ fn a_cropped_source_lands_centred_on_the_target_raster() {
         }),
         ..PictureProcessing::default()
     };
-    let plan = picture.plan(SOURCE_WIDTH, SOURCE_HEIGHT).expect("plan");
+    let plan = picture
+        .plan(SourceRaster::square(SOURCE_WIDTH, SOURCE_HEIGHT))
+        .expect("plan");
     eprintln!("plan: {}", plan.describe());
     eprintln!("filters: {}", plan.filters.join(","));
     assert_eq!(
@@ -310,7 +312,7 @@ fn black_bars_are_detected_from_a_few_sampled_frames() {
         crop,
         ..PictureProcessing::default()
     }
-    .plan(SOURCE_WIDTH, SOURCE_HEIGHT)
+    .plan(SourceRaster::square(SOURCE_WIDTH, SOURCE_HEIGHT))
     .expect("plan");
     assert!(
         plan.output_height.abs_diff(content_height) <= 2 * DETECTION_TOLERANCE,
@@ -396,7 +398,9 @@ fn a_scaled_down_picture_sits_at_its_offset_with_black_around_it() {
         offset_x: 200,
         offset_y: -100,
     });
-    let plan = picture.plan(SOURCE_WIDTH, SOURCE_HEIGHT).expect("plan");
+    let plan = picture
+        .plan(SourceRaster::square(SOURCE_WIDTH, SOURCE_HEIGHT))
+        .expect("plan");
     eprintln!("plan: {}", plan.describe());
     let (left, top) = (plan.pad_left, plan.pad_top);
     let (right, bottom) = (left + plan.scaled_width, top + plan.scaled_height);
@@ -456,7 +460,9 @@ fn an_overfilled_picture_fills_the_raster_and_its_window_follows_the_offset() {
             offset_x,
             offset_y: 0,
         });
-        let plan = picture.plan(SOURCE_WIDTH, SOURCE_HEIGHT).expect("plan");
+        let plan = picture
+            .plan(SourceRaster::square(SOURCE_WIDTH, SOURCE_HEIGHT))
+            .expect("plan");
         eprintln!("plan: {}", plan.describe());
         // the white half ends at the scaled picture's middle column
         let white_edge = plan.scaled_width / 2 - plan.overfill_left;
