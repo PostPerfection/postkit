@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- **`colour::XyzToRec709`**: 12-bit DCI X'Y'Z' codes to 16-bit Rec.709 with the 52.37/48 scale, the inverse of `DcdmTransform::to_xyz` for `Rec709` (gamma 2.2) or `Rec1886` (gamma 2.4), and `new` refuses any other space. `frame_xyz12le_to_rgb48le_inplace` converts an ffmpeg `xyz12le` frame in place. A colour encoded and converted back is within 0.001 in linear light at either gamma.
+
 ### Changed
 - **Picture plans take the source's pixel shape**: `PictureProcessing::plan`, `plan_with_transparent_pad` and `fill_crop` take a `SourceRaster` of width, height and `PixelAspect`, and the fit sizes the picture by the width it is shown at, so a 720x576 16:9 PAL source fits a Flat box as 1920x1080 where it fitted as 1350x1080. `VideoInfo` has `pixel_aspect`, read from ffprobe's `sample_aspect_ratio`, and `VideoInfo::raster` returns the `SourceRaster`. `encode::source_raster` returns a `SourceRaster`, and the in-process decode's probe reads the same aspect. `PicturePlan.rotated_width` and `rotated_height` are `rotated`, a `SourceRaster`. `probe::parse_pixel_aspect` reads ffprobe's `64:45` spelling.
 - **The compressor's X'Y'Z' transform takes a gamma**: `CompressParams.apply_xyz_transform` and `StillHold.apply_xyz_transform` are `xyz_source_gamma: Option<f32>`, passed to grok's `xyz_source_gamma`, and `SourceColour::applies_xyz_transform` is `compressor_xyz_source_gamma`. `ColourSpace::Rec1886` (`rec1886`, `bt1886`) is Rec.709 with gamma 2.4, and `SourceColour::DisplayRgbBt1886` sends it through grok's transform. `SourceColour::is_display_rgb` is true for the three display RGB variants. A flat 50% grey compressed losslessly and decoded lands within one code of the computed Y' at both 2.2 and 2.4. Needs a grok with `xyz_source_gamma`.

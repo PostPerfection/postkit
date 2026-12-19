@@ -1200,6 +1200,50 @@ impl XyzToSrgb {
     }
 }
 
+pub struct XyzToRec709 {
+    expand: Vec<f32>,
+    matrix: [[f32; 3]; 3],
+    // indexed by the square root of linear light, a linear index leaves the gamma encode coarse near black
+    encode: Vec<u16>,
+}
+
+impl XyzToRec709 {
+    pub fn new(space: ColourSpace) -> Result<Self, String> {
+        let gamma = space.compressor_xyz_source_gamma().ok_or_else(|| {
+            format!("{space:?} has no Rec.709 picture to export to, use rec709 or rec1886")
+        })?;
+        let scale = f64::from(DCI_PEAK_LUMINANCE / DCI_REFERENCE_WHITE);
+        let matrix = inverse_matrix(&as_f64(&REC709_TO_XYZ))
+            .map(|row| row.map(|coefficient| (coefficient * scale) as f32));
+        let full_scale = f32::from(u16::MAX);
+        let encode = (0..=u16::MAX)
+            .map(|index| {
+                let linear = (f32::from(index) / full_scale).powi(2);
+                (linear.powf(1.0 / gamma) * full_scale + 0.5) as u16
+            })
+            .collect();
+        Ok(Self {
+            expand: dcdm_expansion_table(),
+            matrix,
+            encode,
+        })
+    }
+
+    pub fn pixel(&self, xyz: [u16; 3]) -> [u16; 3] {
+        let linear_xyz = xyz.map(|code| self.expand[usize::from(code.min(4095))]);
+        let full_scale = f32::from(u16::MAX);
+        mat_vec(&self.matrix, linear_xyz)
+            .map(|linear| self.encode[(linear.clamp(0.0, 1.0).sqrt() * full_scale + 0.5) as usize])
+    }
+
+    pub fn frame_xyz12le_to_rgb48le_inplace(&self, buf: &mut [u8]) {
+        // ffmpeg's xyz12le holds each 12-bit code in the high bits of a little-endian 16-bit sample
+        map_rgb48_inplace(buf, SampleOrder::Little, |codes| {
+            self.pixel(codes.map(|code| code >> 4))
+        });
+    }
+}
+
 #[cfg(feature = "icc")]
 pub(crate) mod icc {
     use super::{D65_WHITE_XYZ, DCI_PEAK_LUMINANCE, DCI_REFERENCE_WHITE};
@@ -1811,6 +1855,62 @@ mod tests_display {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_rec709_export_inverts_the_encode_at_both_gammas() {
+        for (space, gamma) in [
+            (ColourSpace::Rec709, REC709_GAMMA),
+            (ColourSpace::Rec1886, BT1886_GAMMA),
+        ] {
+            assert_round_trip(space, gamma);
+        }
+    }
+
+    fn assert_round_trip(space: ColourSpace, gamma: f32) {
+        // compared in linear light: the gamma encode stretches the 12-bit X'Y'Z' step near black
+        const TOLERANCE_LINEAR: f32 = 0.002;
+        let encode = DcdmTransform::to_xyz(space).unwrap();
+        let export = XyzToRec709::new(space).unwrap();
+        let linear = |code: u16| (f32::from(code) / 65535.0).powf(gamma);
+        for rgb16 in [
+            [65535u16, 65535, 65535],
+            [65535, 0, 0],
+            [0, 65535, 0],
+            [0, 0, 65535],
+            [32768, 32768, 32768],
+            [49152, 16384, 32768],
+            [4096, 4096, 4096],
+            [0, 0, 0],
+        ] {
+            let out = export.pixel(encode.pixel(rgb16, 4095));
+            for channel in 0..3 {
+                let error = (linear(out[channel]) - linear(rgb16[channel])).abs();
+                assert!(
+                    error <= TOLERANCE_LINEAR,
+                    "{space:?}: channel {channel} of {rgb16:?} came back {out:?}, {error} off in linear light"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_rec709_export_puts_dci_white_at_full_scale() {
+        let export = XyzToRec709::new(ColourSpace::Rec709).unwrap();
+        let mut frame: Vec<u8> = white_codes(D65_WHITE_XYZ, 1.0)
+            .iter()
+            .flat_map(|code| (code << 4).to_le_bytes())
+            .collect();
+        export.frame_xyz12le_to_rgb48le_inplace(&mut frame);
+        for channel in frame.as_chunks::<2>().0 {
+            let code = u16::from_le_bytes(*channel);
+            assert!(code >= 65000, "white exported as {frame:?}");
+        }
+    }
+
+    #[test]
+    fn the_rec709_export_refuses_a_space_with_other_primaries() {
+        assert!(XyzToRec709::new(ColourSpace::P3).is_err());
     }
 
     #[test]

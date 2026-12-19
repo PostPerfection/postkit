@@ -112,7 +112,7 @@ run the ffmpeg and ffprobe programs, 8 or later, from `PATH`, built with libzimg
 for the `zscale` filter. Homebrew and conda-forge build without it. macOS CI
 (and local macOS) uses the pinned arm64 9.0.1 zip from
 `https://ffmpeg.martin-riedl.de/download/macos/arm64/1787073674_9.0.1`
-(`ffmpeg.zip` / `ffprobe.zip`); Linux and Windows CI use BtbN's n8.1 gpl
+(`ffmpeg.zip` / `ffprobe.zip`); Linux and Windows CI use BtbN's n9.1 gpl
 builds. Put that `ffmpeg` first on `PATH`, `brew shellenv` otherwise wins.
 
 `POSTKIT_IAB_VALIDATION_STREAMS` names a directory holding DTS's 148 IAB
