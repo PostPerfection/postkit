@@ -212,23 +212,24 @@ pub(crate) fn first_source_frame(directory: &Path) -> Result<PathBuf, String> {
 /// The picture's size: a container's own raster, or the first frame of an
 /// image sequence. A TIFF is read by postkit itself, since ffprobe cannot read
 /// a 12-bit one.
-pub fn source_raster(picture: &Path) -> Result<(u32, u32), String> {
+pub fn source_raster(picture: &Path) -> Result<crate::picture_processing::SourceRaster, String> {
+    use crate::picture_processing::SourceRaster;
     let measured = match detect_input_type(picture) {
         InputType::ImageSequence if picture.is_dir() => first_source_frame(picture)?,
         InputType::PictureMxf => {
             let info = crate::mxf_unwrap::probe_picture_mxf(picture)?;
-            return Ok((info.width, info.height));
+            return Ok(SourceRaster::square(info.width, info.height));
         }
         _ => picture.to_path_buf(),
     };
     if detect_image_format(&measured) == ImageFormat::Tiff {
         let frame = crate::grok::load_tiff(&measured)?;
-        return Ok((frame.width, frame.height));
+        return Ok(SourceRaster::square(frame.width, frame.height));
     }
     let info = crate::probe::probe_video(&measured)
         .filter(|info| info.width > 0 && info.height > 0)
         .ok_or_else(|| format!("cannot read the picture size of {}", measured.display()))?;
-    Ok((info.width, info.height))
+    Ok(info.raster())
 }
 
 // ─── Streaming encode (FFmpeg libraries → raw frames → in-process grok) ─────
@@ -880,7 +881,12 @@ pub fn probe_decode_source(input: &Path, source: DecodeSource) -> (u32, u32, u64
         ffprobe_number(stream, "height"),
     ) {
         (Some(width), Some(height)) => {
-            crate::probe::displayed_raster(input, demuxer, width, height)
+            let raster = crate::probe::displayed_raster(
+                input,
+                demuxer,
+                crate::picture_processing::SourceRaster::square(width, height),
+            );
+            (raster.width, raster.height)
         }
         _ => (0, 0),
     };

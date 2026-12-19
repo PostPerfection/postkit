@@ -382,8 +382,7 @@ fn pixel_format_info(parameters: &ffi::AVCodecParameters) -> PixelFormatInfo {
 // ─── probing ─────────────────────────────────────────────────────────────────
 
 pub(crate) struct SourceProbe {
-    pub width: u32,
-    pub height: u32,
+    pub raster: crate::picture_processing::SourceRaster,
     pub frame_count: u64,
     pub pixel_format: PixelFormatInfo,
 }
@@ -414,14 +413,29 @@ pub(crate) fn probe(
     let stream = input.stream(index).expect("the chosen stream exists");
     let parameters = stream_parameters(&stream);
     let crop = container_crop(parameters).unwrap_or_default();
-    let (width, height) = crate::probe::DisplaySideData {
+    // ffmpeg's guess takes the container's sample aspect over the codec's, as ffprobe reports it
+    let sample_aspect = unsafe {
+        ffi::av_guess_sample_aspect_ratio(
+            input.as_ptr() as *mut ffi::AVFormatContext,
+            stream.as_ptr() as *mut ffi::AVStream,
+            std::ptr::null_mut(),
+        )
+    };
+    let raster = crate::probe::DisplaySideData {
         crop_top: crop[0],
         crop_bottom: crop[1],
         crop_left: crop[2],
         crop_right: crop[3],
         rotation_degrees: display_rotation_degrees(parameters),
     }
-    .applied_to(parameters.width as u32, parameters.height as u32);
+    .applied_to(crate::picture_processing::SourceRaster {
+        width: parameters.width as u32,
+        height: parameters.height as u32,
+        pixel_aspect: crate::picture_processing::PixelAspect::from_ratio(
+            i64::from(sample_aspect.num),
+            i64::from(sample_aspect.den),
+        ),
+    });
     let rate = stream.rate();
     let duration = stream.duration();
     let measured_by_duration = source == DecodeSource::Video
@@ -442,8 +456,7 @@ pub(crate) fn probe(
         packet_count(path, source, index)?
     };
     Ok(SourceProbe {
-        width,
-        height,
+        raster,
         frame_count,
         pixel_format: pixel_format_info(parameters),
     })
@@ -1837,7 +1850,7 @@ mod tests {
                 let (width, height) = size.split_once('x').expect("WxH");
                 (width.parse().unwrap(), height.parse().unwrap())
             }
-            Err(_) => (probed.width, probed.height),
+            Err(_) => (probed.raster.width, probed.raster.height),
         };
         let pixel_format =
             crate::encode::PlanarYuvPixelFormat::from_ffmpeg_name(&probed.pixel_format.pix_fmt)

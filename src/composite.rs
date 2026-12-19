@@ -198,10 +198,8 @@ fn open_layer(
         range.check_against_probe(probed.frame_count)?;
     }
     let plan = match alpha {
-        AlphaChannel::Dropped => layer.picture.plan(probed.width, probed.height),
-        AlphaChannel::Kept => layer
-            .picture
-            .plan_with_transparent_pad(probed.width, probed.height),
+        AlphaChannel::Dropped => layer.picture.plan(probed.raster),
+        AlphaChannel::Kept => layer.picture.plan_with_transparent_pad(probed.raster),
     }?;
     let (width, height) = (plan.output_width, plan.output_height);
     let chain = decode_chain(

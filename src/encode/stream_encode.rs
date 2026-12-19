@@ -578,9 +578,8 @@ fn decoded_frames(
     String,
 > {
     let probed = crate::ffmpeg_decode::probe(&opts.input, opts.decode_source, known_frame_count)?;
-    let (source_width, source_height, source_frames) =
-        (probed.width, probed.height, probed.frame_count);
-    if source_width == 0 || source_height == 0 {
+    let source_frames = probed.frame_count;
+    if probed.raster.width == 0 || probed.raster.height == 0 {
         return Err("Could not determine video dimensions".to_string());
     }
     if let Some(range) = opts.frame_range {
@@ -589,7 +588,7 @@ fn decoded_frames(
     let total_frames = opts
         .frame_range
         .map_or(source_frames, |range| range.frame_count);
-    let plan = opts.picture.plan(source_width, source_height)?;
+    let plan = opts.picture.plan(probed.raster)?;
     tracing::info!("picture: {}", plan.describe());
     let (width, height) = (plan.output_width, plan.output_height);
 
@@ -782,6 +781,7 @@ mod tests {
     use super::*;
     use crate::encode::tests::hdr10_source;
     use crate::encode::{PACKED_RGB_BYTES_PER_PIXEL, find_source_frames, write_image_concat_list};
+    use crate::picture_processing::SourceRaster;
     use std::path::PathBuf;
 
     /// The filters one picture plan decodes with.
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn a_frame_window_trims_after_the_fps_filter() {
         let plain = crate::picture_processing::PictureProcessing::default()
-            .plan(1920, 1080)
+            .plan(SourceRaster::square(1920, 1080))
             .unwrap();
         let window = FrameRange {
             first_frame: 7200,
@@ -840,7 +840,7 @@ mod tests {
             denoise: true,
             ..crate::picture_processing::PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!(
             planned(
@@ -867,7 +867,7 @@ mod tests {
             }),
             ..crate::picture_processing::PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         let without_fade = planned(
             FrameRate::whole(24),
@@ -914,7 +914,7 @@ mod tests {
     #[test]
     fn the_lut_source_decodes_through_lut3d() {
         let plain = crate::picture_processing::PictureProcessing::default()
-            .plan(1920, 1080)
+            .plan(SourceRaster::square(1920, 1080))
             .unwrap();
         assert_eq!(
             planned(
@@ -955,7 +955,7 @@ mod tests {
             },
             ..crate::picture_processing::PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!(
             planned(
@@ -1327,7 +1327,7 @@ mod tests {
     fn only_an_eight_bit_yuv_source_on_the_rgb_pipe_converts_to_sixteen_bits() {
         let untouched = "fps=24";
         let plain = crate::picture_processing::PictureProcessing::default()
-            .plan(1920, 1080)
+            .plan(SourceRaster::square(1920, 1080))
             .unwrap();
         let picture = planned(
             FrameRate::whole(24),
@@ -1419,7 +1419,7 @@ mod tests {
             }),
             ..crate::picture_processing::PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap()
     }
 
@@ -1435,7 +1435,7 @@ mod tests {
             }),
             ..crate::picture_processing::PictureProcessing::default()
         }
-        .plan_with_transparent_pad(1920, 1080)
+        .plan_with_transparent_pad(SourceRaster::square(1920, 1080))
         .unwrap();
         let picture = planned(FrameRate::whole(24), &SourceColour::DisplayRgb, &plan, None);
         let fit = "scale=w=1524:h=858:flags=lanczos,pad=w=2048:h=1080:x=262:y=110:color=black@0";
@@ -1750,7 +1750,7 @@ mod tests {
         let packed_rgb = EncoderInputFormat::PackedRgb(SampleOrder::Big);
 
         let plain = crate::picture_processing::PictureProcessing::default()
-            .plan(SOLID_COLOUR_SIZE, SOLID_COLOUR_SIZE)
+            .plan(SourceRaster::square(SOLID_COLOUR_SIZE, SOLID_COLOUR_SIZE))
             .unwrap();
         // what a subtitle burn to a DCI raster decodes through: postkit reads
         // the samples, so the frames are packed RGB and the geometry runs on them
@@ -1764,7 +1764,7 @@ mod tests {
             }),
             ..crate::picture_processing::PictureProcessing::default()
         }
-        .plan(SOLID_COLOUR_SIZE, SOLID_COLOUR_SIZE)
+        .plan(SourceRaster::square(SOLID_COLOUR_SIZE, SOLID_COLOUR_SIZE))
         .unwrap();
         let lut = dir.path().join("identity.cube");
         std::fs::write(

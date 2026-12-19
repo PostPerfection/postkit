@@ -2,6 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::picture_processing::{PixelAspect, SourceRaster};
 use crate::timecode::parse_frame_rate;
 
 /// Video stream metadata from ffprobe.
@@ -27,9 +28,19 @@ pub struct VideoInfo {
     pub color_primaries: String,
     #[serde(default)]
     pub bit_rate: Option<u64>,
+    #[serde(default)]
+    pub pixel_aspect: PixelAspect,
 }
 
 impl VideoInfo {
+    pub fn raster(&self) -> SourceRaster {
+        SourceRaster {
+            width: self.width,
+            height: self.height,
+            pixel_aspect: self.pixel_aspect,
+        }
+    }
+
     pub fn pixel_format(&self) -> PixelFormatInfo {
         PixelFormatInfo {
             pix_fmt: self.pix_fmt.clone(),
@@ -157,19 +168,21 @@ pub fn probe_video(path: &Path) -> Option<VideoInfo> {
         path,
         &[
             "-show_entries",
-            "stream=codec_type,codec_name,bit_rate,r_frame_rate,width,height",
+            "stream=codec_type,codec_name,bit_rate,r_frame_rate,width,height,sample_aspect_ratio",
         ],
     )
     .ok()?;
     let streams = probed["streams"].as_array()?;
     let first_of = |kind: &str| streams.iter().find(|stream| stream["codec_type"] == kind);
     let video = first_of("video")?;
-    let (width, height) = displayed_raster(
-        path,
-        &[],
-        ffprobe_number(video, "width")?,
-        ffprobe_number(video, "height")?,
-    );
+    let stored = SourceRaster {
+        width: ffprobe_number(video, "width")?,
+        height: ffprobe_number(video, "height")?,
+        pixel_aspect: ffprobe_text(video, "sample_aspect_ratio")
+            .as_deref()
+            .map_or(PixelAspect::SQUARE, parse_pixel_aspect),
+    };
+    let displayed = displayed_raster(path, &[], stored);
     let (fps_num, fps_den) = parse_frame_rate(&ffprobe_text(video, "r_frame_rate")?)?;
 
     let total_frames = frame_count(path, fps_num, fps_den);
@@ -178,8 +191,8 @@ pub fn probe_video(path: &Path) -> Option<VideoInfo> {
 
     Some(VideoInfo {
         codec_name: ffprobe_text(video, "codec_name").unwrap_or_else(untagged),
-        width,
-        height,
+        width: displayed.width,
+        height: displayed.height,
         fps_num,
         fps_den,
         has_audio: first_of("audio").is_some(),
@@ -190,7 +203,19 @@ pub fn probe_video(path: &Path) -> Option<VideoInfo> {
         color_transfer: pixel_format.color_transfer,
         color_primaries: pixel_format.color_primaries,
         bit_rate: ffprobe_number(video, "bit_rate"),
+        pixel_aspect: displayed.pixel_aspect,
     })
+}
+
+// ffprobe prints a sample aspect ratio as 64:45
+pub fn parse_pixel_aspect(ratio: &str) -> PixelAspect {
+    let parsed = ratio
+        .split_once(':')
+        .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)));
+    match parsed {
+        Some((width, height)) => PixelAspect::from_ratio(width, height),
+        None => PixelAspect::SQUARE,
+    }
 }
 
 const QUARTER_TURN_DEGREES: i64 = 90;
@@ -208,13 +233,20 @@ pub(crate) struct DisplaySideData {
 
 impl DisplaySideData {
     // the container crop comes first, then a quarter turn swaps the axes
-    pub(crate) fn applied_to(&self, width: u32, height: u32) -> (u32, u32) {
-        let cropped_width = width.saturating_sub(self.crop_left + self.crop_right);
-        let cropped_height = height.saturating_sub(self.crop_top + self.crop_bottom);
+    pub(crate) fn applied_to(&self, stored: SourceRaster) -> SourceRaster {
+        let cropped = SourceRaster {
+            width: stored
+                .width
+                .saturating_sub(self.crop_left + self.crop_right),
+            height: stored
+                .height
+                .saturating_sub(self.crop_top + self.crop_bottom),
+            pixel_aspect: stored.pixel_aspect,
+        };
         if self.rotation_degrees.rem_euclid(HALF_TURN_DEGREES) == QUARTER_TURN_DEGREES {
-            return (cropped_height, cropped_width);
+            return cropped.turned();
         }
-        (cropped_width, cropped_height)
+        cropped
     }
 }
 
@@ -222,9 +254,8 @@ impl DisplaySideData {
 pub(crate) fn displayed_raster(
     path: &Path,
     demuxer_args: &[&str],
-    width: u32,
-    height: u32,
-) -> (u32, u32) {
+    stored: SourceRaster,
+) -> SourceRaster {
     let options = [
         demuxer_args,
         &[
@@ -236,7 +267,7 @@ pub(crate) fn displayed_raster(
     ]
     .concat();
     let Ok(probed) = ffprobe_json(path, &options) else {
-        return (width, height);
+        return stored;
     };
     let entries = probed["streams"][0]["side_data_list"].as_array();
     let entries = entries.map(Vec::as_slice).unwrap_or_default();
@@ -256,7 +287,7 @@ pub(crate) fn displayed_raster(
         crop_right: pixels("crop_right"),
         rotation_degrees: rotations.next().unwrap_or(0),
     };
-    side_data.applied_to(width, height)
+    side_data.applied_to(stored)
 }
 
 /// How many frames the video stream holds. ffprobe's `-count_frames` decodes
@@ -396,6 +427,30 @@ mod tests {
         assert_eq!(info.pix_fmt, "yuv420p");
         assert_eq!(info.color_space, "unknown");
         assert_eq!(info.color_range, "unknown");
+    }
+
+    #[test]
+    fn both_probes_read_the_pixel_aspect_a_widescreen_clip_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let widescreen = clip(dir.path(), "wide.mp4", "yuv420p", &["-aspect", "16:9"]);
+        let four_by_three = PixelAspect {
+            width: 4,
+            height: 3,
+        };
+        let info = probe_video(&widescreen).unwrap();
+        assert_eq!((info.width, info.height), (64, 48));
+        assert_eq!(info.pixel_aspect, four_by_three);
+        let decoded =
+            crate::ffmpeg_decode::probe(&widescreen, crate::encode::DecodeSource::Video, None)
+                .unwrap();
+        assert_eq!(decoded.raster, info.raster());
+    }
+
+    #[test]
+    fn a_clip_without_an_aspect_has_square_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = probe_video(&clip(dir.path(), "square.mp4", "yuv420p", &[])).unwrap();
+        assert_eq!(info.pixel_aspect, PixelAspect::SQUARE);
     }
 
     fn remuxed(dir: &Path, source: &Path, name: &str, input_args: &[&str]) -> std::path::PathBuf {

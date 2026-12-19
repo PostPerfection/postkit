@@ -48,6 +48,73 @@ fn floor_to_even(value: u32) -> u32 {
     value & !1
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelAspect {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PixelAspect {
+    pub const SQUARE: PixelAspect = PixelAspect {
+        width: 1,
+        height: 1,
+    };
+
+    pub fn from_ratio(width: i64, height: i64) -> PixelAspect {
+        // ffmpeg writes 0:1 for a stream that names no pixel shape, and players draw those pixels square
+        if width <= 0 || height <= 0 {
+            return PixelAspect::SQUARE;
+        }
+        PixelAspect {
+            width: width as u32,
+            height: height as u32,
+        }
+    }
+
+    fn turned(self) -> PixelAspect {
+        PixelAspect {
+            width: self.height,
+            height: self.width,
+        }
+    }
+}
+
+impl Default for PixelAspect {
+    fn default() -> Self {
+        PixelAspect::SQUARE
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRaster {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_aspect: PixelAspect,
+}
+
+impl SourceRaster {
+    pub fn square(width: u32, height: u32) -> SourceRaster {
+        SourceRaster {
+            width,
+            height,
+            pixel_aspect: PixelAspect::SQUARE,
+        }
+    }
+
+    pub(crate) fn turned(self) -> SourceRaster {
+        SourceRaster {
+            width: self.height,
+            height: self.width,
+            pixel_aspect: self.pixel_aspect.turned(),
+        }
+    }
+
+    pub fn displayed_width(&self) -> u32 {
+        let stretch = f64::from(self.pixel_aspect.width) / f64::from(self.pixel_aspect.height);
+        (f64::from(self.width) * stretch).round() as u32
+    }
+}
+
 /// Pixels removed from each side of the source, in source pixels and in the
 /// source's own orientation, so a crop is expressed before any rotation or flip.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,11 +205,10 @@ pub enum Rotation {
 }
 
 impl Rotation {
-    /// Size after the turn.
-    fn applied_to(&self, width: u32, height: u32) -> (u32, u32) {
+    fn swaps_axes(&self) -> bool {
         match self {
-            Rotation::None | Rotation::Half => (width, height),
-            Rotation::Clockwise90 | Rotation::CounterClockwise90 => (height, width),
+            Rotation::None | Rotation::Half => false,
+            Rotation::Clockwise90 | Rotation::CounterClockwise90 => true,
         }
     }
 
@@ -289,24 +355,20 @@ impl PictureProcessing {
 
     /// Work out every intermediate size and the ffmpeg filter chain for a source
     /// of the given size. Pure arithmetic: no ffmpeg is run.
-    pub fn plan(&self, source_width: u32, source_height: u32) -> Result<PicturePlan, String> {
-        self.plan_with_pad(source_width, source_height, PAD_COLOUR)
+    pub fn plan(&self, source: SourceRaster) -> Result<PicturePlan, String> {
+        self.plan_with_pad(source, PAD_COLOUR)
     }
 
-    pub fn plan_with_transparent_pad(
-        &self,
-        source_width: u32,
-        source_height: u32,
-    ) -> Result<PicturePlan, String> {
-        self.plan_with_pad(source_width, source_height, TRANSPARENT_PAD_COLOUR)
+    pub fn plan_with_transparent_pad(&self, source: SourceRaster) -> Result<PicturePlan, String> {
+        self.plan_with_pad(source, TRANSPARENT_PAD_COLOUR)
     }
 
-    fn plan_with_pad(
-        &self,
-        source_width: u32,
-        source_height: u32,
-        pad_colour: &str,
-    ) -> Result<PicturePlan, String> {
+    fn plan_with_pad(&self, source: SourceRaster, pad_colour: &str) -> Result<PicturePlan, String> {
+        let SourceRaster {
+            width: source_width,
+            height: source_height,
+            pixel_aspect,
+        } = source;
         if source_width == 0 || source_height == 0 {
             return Err(format!(
                 "source raster is {source_width}x{source_height}, so there is no picture to process"
@@ -320,14 +382,22 @@ impl PictureProcessing {
                 self.crop.left, self.crop.right, self.crop.top, self.crop.bottom
             ));
         }
-        let (rotated_width, rotated_height) =
-            self.rotation.applied_to(cropped_width, cropped_height);
+        let cropped = SourceRaster {
+            width: cropped_width,
+            height: cropped_height,
+            pixel_aspect,
+        };
+        let rotated = if self.rotation.swaps_axes() {
+            cropped.turned()
+        } else {
+            cropped
+        };
 
         let placement = self.fit.map(|fit| fit.placement).unwrap_or_default();
         let (scaled_width, scaled_height, output_width, output_height) = match &self.fit {
             Some(fit) => {
                 let (scaled_width, scaled_height) =
-                    fit.scaled_size(rotated_width, rotated_height)?;
+                    fit.scaled_size(rotated.displayed_width(), rotated.height)?;
                 (
                     scaled_width,
                     scaled_height,
@@ -335,7 +405,7 @@ impl PictureProcessing {
                     fit.raster_height,
                 )
             }
-            None => (rotated_width, rotated_height, rotated_width, rotated_height),
+            None => (rotated.width, rotated.height, rotated.width, rotated.height),
         };
         // an odd offset is rounded down by ffmpeg's pad on a subsampled source,
         // so the picture would sit a column or a row off what this plan says
@@ -346,7 +416,7 @@ impl PictureProcessing {
         let visible_width = scaled_width.min(output_width);
         let visible_height = scaled_height.min(output_height);
 
-        let scales = (scaled_width, scaled_height) != (rotated_width, rotated_height);
+        let scales = (scaled_width, scaled_height) != (rotated.width, rotated.height);
         let crops_overfill = (visible_width, visible_height) != (scaled_width, scaled_height);
         let pads = (output_width, output_height) != (visible_width, visible_height);
         let changes_geometry = !crop.is_none()
@@ -400,8 +470,7 @@ impl PictureProcessing {
             rotation: self.rotation,
             cropped_width,
             cropped_height,
-            rotated_width,
-            rotated_height,
+            rotated,
             scaled_width,
             scaled_height,
             placement,
@@ -428,8 +497,7 @@ pub struct PicturePlan {
     pub rotation: Rotation,
     pub cropped_width: u32,
     pub cropped_height: u32,
-    pub rotated_width: u32,
-    pub rotated_height: u32,
+    pub rotated: SourceRaster,
     pub scaled_width: u32,
     pub scaled_height: u32,
     pub placement: Placement,
@@ -669,17 +737,23 @@ pub fn require_one_crop_decider(manual: bool, auto: bool, fill: bool) -> Result<
 
 /// The centred crop that brings the source to the box's aspect. A quarter turn
 /// happens after the crop, so the box's aspect is wanted the other way round.
-pub fn fill_crop(
-    source_width: u32,
-    source_height: u32,
-    (box_width, box_height): (u32, u32),
-    rotation: Rotation,
-) -> Crop {
-    let (aspect_width, aspect_height) = match rotation {
-        Rotation::Clockwise90 | Rotation::CounterClockwise90 => (box_height, box_width),
-        Rotation::None | Rotation::Half => (box_width, box_height),
+pub fn fill_crop(source: SourceRaster, fit_box: (u32, u32), rotation: Rotation) -> Crop {
+    let (aspect_width, aspect_height) = if rotation.swaps_axes() {
+        (fit_box.1, fit_box.0)
+    } else {
+        fit_box
     };
-    Crop::to_aspect(source_width, source_height, aspect_width, aspect_height)
+    // the crop is counted in stored pixels, so the box's shape is narrowed by the pixel's
+    let PixelAspect {
+        width: pixel_width,
+        height: pixel_height,
+    } = source.pixel_aspect;
+    Crop::to_aspect(
+        source.width,
+        source.height,
+        aspect_width * pixel_height,
+        aspect_height * pixel_width,
+    )
 }
 
 /// Measure the black borders around the content. An image sequence has no
@@ -788,12 +862,44 @@ mod tests {
 
     #[test]
     fn a_quarter_turn_takes_the_fill_crop_aspect_the_other_way_round() {
-        let flat = fill_crop(1920, 1080, (2048, 858), Rotation::None);
+        let flat = fill_crop(
+            SourceRaster::square(1920, 1080),
+            (2048, 858),
+            Rotation::None,
+        );
         assert_eq!(flat.left, 0);
         assert!(flat.top > 0);
-        let turned = fill_crop(1920, 1080, (2048, 858), Rotation::Clockwise90);
+        let turned = fill_crop(
+            SourceRaster::square(1920, 1080),
+            (2048, 858),
+            Rotation::Clockwise90,
+        );
         assert_eq!(turned.top, 0);
         assert!(turned.left > 0);
+    }
+
+    #[test]
+    fn an_hdv_source_is_fill_cropped_by_its_displayed_shape() {
+        let hdv = SourceRaster {
+            width: 1440,
+            height: 1080,
+            pixel_aspect: PixelAspect {
+                width: 4,
+                height: 3,
+            },
+        };
+        let square = fill_crop(
+            SourceRaster::square(1920, 1080),
+            (1998, 1080),
+            Rotation::None,
+        );
+        let anamorphic = fill_crop(hdv, (1998, 1080), Rotation::None);
+        assert_eq!((anamorphic.left, anamorphic.right), (0, 0));
+        assert_eq!(
+            (anamorphic.top, anamorphic.bottom),
+            (square.top, square.bottom)
+        );
+        assert!(anamorphic.top > 0);
     }
 
     #[test]
@@ -820,7 +926,9 @@ mod tests {
 
     #[test]
     fn an_identity_processing_emits_no_filters() {
-        let plan = PictureProcessing::default().plan(1920, 1080).unwrap();
+        let plan = PictureProcessing::default()
+            .plan(SourceRaster::square(1920, 1080))
+            .unwrap();
         assert!(plan.filters.is_empty());
         assert!(plan.is_identity());
         assert_eq!((plan.output_width, plan.output_height), (1920, 1080));
@@ -844,7 +952,7 @@ mod tests {
             crop,
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((plan.cropped_width, plan.cropped_height), (1920, 804));
 
@@ -875,7 +983,7 @@ mod tests {
             }),
             ..PictureProcessing::default()
         };
-        let plan = processing.plan(1920, 1080).unwrap();
+        let plan = processing.plan(SourceRaster::square(1920, 1080)).unwrap();
 
         assert_eq!((plan.cropped_width, plan.cropped_height), (1920, 804));
         assert_eq!((plan.scaled_width, plan.scaled_height), (2048, 856));
@@ -906,7 +1014,7 @@ mod tests {
             },
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!(
             plan.crop,
@@ -925,7 +1033,7 @@ mod tests {
             crop: Crop::to_aspect(1919, 1080, 1, 1),
             ..PictureProcessing::default()
         }
-        .plan(1919, 1080)
+        .plan(SourceRaster::square(1919, 1080))
         .unwrap();
         assert_eq!(odd.crop.left, 418);
         assert_eq!((odd.cropped_width, odd.cropped_height), (1080, 1080));
@@ -943,7 +1051,7 @@ mod tests {
             }),
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((plan.scaled_width, plan.scaled_height), (1524, 858));
         assert_eq!((plan.pad_left, plan.pad_top), (262, 110));
@@ -971,12 +1079,49 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_pal_source_fits_by_its_displayed_shape() {
+        let wide_pal = SourceRaster {
+            width: 720,
+            height: 576,
+            pixel_aspect: PixelAspect {
+                width: 64,
+                height: 45,
+            },
+        };
+        let plan = flat_fit(Placement::default()).plan(wide_pal).unwrap();
+        assert_eq!((plan.scaled_width, plan.scaled_height), (1920, 1080));
+        assert!(
+            plan.filters
+                .contains(&"scale=w=1920:h=1080:flags=lanczos".to_string())
+        );
+    }
+
+    #[test]
+    fn a_wide_pal_source_turned_a_quarter_fits_by_its_displayed_shape() {
+        let wide_pal = SourceRaster {
+            width: 720,
+            height: 576,
+            pixel_aspect: PixelAspect {
+                width: 64,
+                height: 45,
+            },
+        };
+        let plan = PictureProcessing {
+            rotation: Rotation::Clockwise90,
+            ..flat_fit(Placement::default())
+        }
+        .plan(wide_pal)
+        .unwrap();
+        assert_eq!((plan.scaled_width, plan.scaled_height), (606, 1080));
+    }
+
+    #[test]
     fn a_half_scale_picture_sits_centred_with_black_around_it() {
         let plan = flat_fit(Placement {
             scale_percent: 50.0,
             ..Placement::default()
         })
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((plan.scaled_width, plan.scaled_height), (960, 540));
         assert_eq!((plan.pad_left, plan.pad_top), (518, 270));
@@ -996,7 +1141,7 @@ mod tests {
             offset_x: 101,
             offset_y: -51,
         })
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((plan.pad_left, plan.pad_top), (618, 218));
         assert_eq!(
@@ -1017,7 +1162,7 @@ mod tests {
             offset_x: 5000,
             offset_y: -5000,
         })
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((plan.pad_left, plan.pad_top), (1998 - 960, 0));
     }
@@ -1028,7 +1173,7 @@ mod tests {
             scale_percent: 150.0,
             ..Placement::default()
         })
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((plan.scaled_width, plan.scaled_height), (2880, 1620));
         assert_eq!((plan.visible_width, plan.visible_height), (1998, 1080));
@@ -1055,7 +1200,7 @@ mod tests {
             offset_x: 100,
             offset_y: 20,
         })
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((moved.overfill_left, moved.overfill_top), (340, 250));
 
@@ -1064,7 +1209,7 @@ mod tests {
             offset_x: 10_000,
             offset_y: -10_000,
         })
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((clamped.overfill_left, clamped.overfill_top), (0, 540));
         assert_eq!(clamped.filters.last().unwrap(), "crop=1998:1080:0:540");
@@ -1085,7 +1230,7 @@ mod tests {
             }),
             ..PictureProcessing::default()
         }
-        .plan(2048, 858)
+        .plan(SourceRaster::square(2048, 858))
         .unwrap();
         assert_eq!((plan.scaled_width, plan.scaled_height), (2252, 942));
         assert_eq!(
@@ -1105,7 +1250,7 @@ mod tests {
                 scale_percent,
                 ..Placement::default()
             })
-            .plan(1920, 1080)
+            .plan(SourceRaster::square(1920, 1080))
             .unwrap_err();
             assert!(refused.contains("positive number"), "{refused}");
         }
@@ -1117,7 +1262,7 @@ mod tests {
             rotation: Rotation::Clockwise90,
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((plan.output_width, plan.output_height), (1080, 1920));
         assert_eq!(plan.filters, vec!["transpose=clock"]);
@@ -1128,7 +1273,7 @@ mod tests {
             rotation: Rotation::Half,
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
         assert_eq!((half.output_width, half.output_height), (1920, 1080));
         assert_eq!(half.filters, vec!["transpose=clock", "transpose=clock"]);
@@ -1147,9 +1292,9 @@ mod tests {
             }),
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap();
-        assert_eq!((plan.rotated_width, plan.rotated_height), (1080, 1920));
+        assert_eq!((plan.rotated.width, plan.rotated.height), (1080, 1920));
         assert_eq!((plan.scaled_width, plan.scaled_height), (606, 1080));
         assert_eq!((plan.pad_left, plan.pad_top), (696, 0));
         assert!(
@@ -1166,7 +1311,7 @@ mod tests {
             denoise: true,
             ..PictureProcessing::default()
         }
-        .plan(720, 576)
+        .plan(SourceRaster::square(720, 576))
         .unwrap();
         assert_eq!(plan.filters, vec!["yadif", "hqdn3d"]);
         assert_eq!(plan.fps_position, 1);
@@ -1180,14 +1325,16 @@ mod tests {
             rotation: Rotation::Clockwise90,
             ..PictureProcessing::default()
         }
-        .plan(640, 480)
+        .plan(SourceRaster::square(640, 480))
         .unwrap();
         assert_eq!(plan.filters, vec!["transpose=clock", "hflip", "vflip"]);
     }
 
     #[test]
     fn an_impossible_plan_fails_loud() {
-        let zero = PictureProcessing::default().plan(0, 1080).unwrap_err();
+        let zero = PictureProcessing::default()
+            .plan(SourceRaster::square(0, 1080))
+            .unwrap_err();
         assert!(zero.contains("0x1080"), "{zero}");
 
         let eaten = PictureProcessing {
@@ -1199,7 +1346,7 @@ mod tests {
             },
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap_err();
         assert!(eaten.contains("leaves nothing"), "{eaten}");
 
@@ -1213,7 +1360,7 @@ mod tests {
             }),
             ..PictureProcessing::default()
         }
-        .plan(1920, 1080)
+        .plan(SourceRaster::square(1920, 1080))
         .unwrap_err();
         assert!(overflowing_box.contains("larger than"), "{overflowing_box}");
     }

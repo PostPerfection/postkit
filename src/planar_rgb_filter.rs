@@ -135,7 +135,7 @@ impl PlanarRgbFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::picture_processing::{Crop, Fit, PictureProcessing};
+    use crate::picture_processing::{Crop, Fit, PictureProcessing, SourceRaster};
 
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 32;
@@ -173,7 +173,7 @@ mod tests {
             }),
             ..Default::default()
         }
-        .plan(WIDTH, HEIGHT)
+        .plan(SourceRaster::square(WIDTH, HEIGHT))
         .unwrap();
         assert!(
             !plan
@@ -229,7 +229,7 @@ mod tests {
             }),
             ..Default::default()
         }
-        .plan(WIDTH, HEIGHT)
+        .plan(SourceRaster::square(WIDTH, HEIGHT))
         .unwrap();
         assert!(
             plan.filters
