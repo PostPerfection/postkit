@@ -534,7 +534,7 @@ mod tests {
             irreversible: false,
             compression_ratio: 1.0,
             mct: false,
-            apply_xyz_transform: false,
+            xyz_source_gamma: None,
             profile: crate::j2k::imf_rsiz(profile, levels),
             num_resolutions: 3,
             ..Default::default()

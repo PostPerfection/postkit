@@ -127,7 +127,7 @@ fn encode_red_imf_frame() -> Vec<u8> {
         compression_ratio: 1.0,
         num_resolutions: 3,
         profile: imf_rsiz(profile, levels),
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         mct: true,
         ..postkit::grok_encoder::CompressParams::default()
     };

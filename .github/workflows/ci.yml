@@ -115,7 +115,7 @@ jobs:
       - name: Setup grok
         uses: PostPerfection/setup-grok@v1.1.3
         with:
-          grok-ref: v21.2.0
+          grok-ref: v22.1.0
 
       - name: Check test tools
         shell: bash

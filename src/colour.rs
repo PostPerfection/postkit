@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 /// Colour space identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColourSpace {
-    /// Rec. 709 / sRGB
+    /// Rec. 709 primaries, linearised with gamma 2.2 like libdcp's rec709_to_xyz
     Rec709,
+    // Rec. 709 primaries graded on a BT.1886 display, linearised with gamma 2.4
+    Rec1886,
     /// DCI-P3
     P3,
     /// P3 primaries with the D65 white, the space an App 2E picture is mastered in
@@ -31,6 +33,7 @@ pub enum ColourSpace {
 pub fn parse_colour_space(name: &str) -> Option<ColourSpace> {
     match name.trim().to_lowercase().as_str() {
         "rec709" | "bt709" => Some(ColourSpace::Rec709),
+        "rec1886" | "bt1886" => Some(ColourSpace::Rec1886),
         "p3" | "dcip3" | "dci-p3" => Some(ColourSpace::P3),
         "p3d65" | "p3-d65" | "displayp3" => Some(ColourSpace::P3D65),
         "xyz" | "ciexyz" => Some(ColourSpace::Xyz),
@@ -39,6 +42,23 @@ pub fn parse_colour_space(name: &str) -> Option<ColourSpace> {
         "acescg" | "ap1" => Some(ColourSpace::AcesCg),
         "logc" | "arrilogc" | "alexa" => Some(ColourSpace::LogC),
         _ => None,
+    }
+}
+
+impl ColourSpace {
+    pub fn compressor_xyz_source_gamma(self) -> Option<f32> {
+        // grok's own X'Y'Z' transform has the Rec.709 matrix only
+        match self {
+            ColourSpace::Rec709 => Some(REC709_GAMMA),
+            ColourSpace::Rec1886 => Some(BT1886_GAMMA),
+            ColourSpace::P3
+            | ColourSpace::P3D65
+            | ColourSpace::Xyz
+            | ColourSpace::Rec2020
+            | ColourSpace::Aces
+            | ColourSpace::AcesCg
+            | ColourSpace::LogC => None,
+        }
     }
 }
 
@@ -150,8 +170,12 @@ fn ffmpeg_color_params(cs: ColourSpace) -> Option<(&'static str, &'static str, &
         ColourSpace::P3 => Some(("bt709", "smpte431", "bt709")),
         ColourSpace::P3D65 => Some(("bt709", "smpte432", "bt709")),
         ColourSpace::Rec2020 => Some(("bt2020ncl", "bt2020", "bt2020-10")),
-        // XYZ/ACES/ACEScg/LogC are not colorspace-filter expressible.
-        ColourSpace::Xyz | ColourSpace::Aces | ColourSpace::AcesCg | ColourSpace::LogC => None,
+        // ffmpeg's colorspace filter has no pure 2.4 gamma transfer
+        ColourSpace::Rec1886
+        | ColourSpace::Xyz
+        | ColourSpace::Aces
+        | ColourSpace::AcesCg
+        | ColourSpace::LogC => None,
     }
 }
 
@@ -311,6 +335,13 @@ pub(crate) struct SourceSpace {
     pub scale: f32,
 }
 
+// the sRGB/D65 matrix grok, libdcp and DCP-o-matic all use, so their X'Y'Z' and ours agree code for code
+const REC709_TO_XYZ: [[f32; 3]; 3] = [
+    [0.412_456_4, 0.357_576_1, 0.180_437_5],
+    [0.212_672_9, 0.715_152_2, 0.072_175],
+    [0.019_333_9, 0.119_192, 0.950_304_1],
+];
+
 /// Resolve a source colour space to its matrix, linearisation and DCI scale.
 ///
 /// The scene-referred spaces are refused: no 3x3 matrix reaches X'Y'Z' from
@@ -319,16 +350,14 @@ pub(crate) fn source_space(space: ColourSpace) -> Result<SourceSpace, String> {
     let dci_scale = DCI_REFERENCE_WHITE / DCI_PEAK_LUMINANCE;
     let resolved = match space {
         ColourSpace::Rec709 => SourceSpace {
-            // the sRGB/D65 matrix grok, libdcp and DoM all use, so their X'Y'Z'
-            // and ours agree code for code
-            to_xyz: [
-                [0.412_456_4, 0.357_576_1, 0.180_437_5],
-                [0.212_672_9, 0.715_152_2, 0.072_175],
-                [0.019_333_9, 0.119_192, 0.950_304_1],
-            ],
-            // gamma 2.2 for display-referred Rec.709, matching libdcp rec709_to_xyz,
-            // DoM and grok. Was 2.4 (Rec.1886); harmonized 2026-07-23.
+            to_xyz: REC709_TO_XYZ,
+            // libdcp's rec709_to_xyz, DCP-o-matic's Rec. 709 preset and grok all use 2.2
             linearisation: Linearisation::Gamma(REC709_GAMMA),
+            scale: dci_scale,
+        },
+        ColourSpace::Rec1886 => SourceSpace {
+            to_xyz: REC709_TO_XYZ,
+            linearisation: Linearisation::Gamma(BT1886_GAMMA),
             scale: dci_scale,
         },
         ColourSpace::P3 => SourceSpace {
@@ -991,7 +1020,8 @@ pub enum RenderingIntent {
 /// DCDM encoding gamma (SMPTE 428-1), used in both directions.
 const DCDM_GAMMA: f32 = 2.6;
 /// Display-referred Rec.709 gamma, used in both directions.
-pub(crate) const REC709_GAMMA: f32 = 2.2;
+pub const REC709_GAMMA: f32 = 2.2;
+const BT1886_GAMMA: f32 = 2.4;
 const MAX_CODE_12BIT: f32 = 4095.0;
 /// SMPTE 428-1 peak luminance the encoding normalises against (cd/m²).
 const DCI_PEAK_LUMINANCE: f32 = 52.37;

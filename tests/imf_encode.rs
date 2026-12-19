@@ -52,12 +52,12 @@ fn red_frame() -> RawFrame {
     }
 }
 
-fn encode_one(rsiz: u16, apply_xyz_transform: bool, dir: &std::path::Path) -> PipelineResult {
+fn encode_one(rsiz: u16, xyz_source_gamma: Option<f32>, dir: &std::path::Path) -> PipelineResult {
     let params = CompressParams {
         compression_ratio: 1.0,
         num_resolutions: 3,
         profile: rsiz,
-        apply_xyz_transform,
+        xyz_source_gamma,
         ..CompressParams::default()
     };
     postkit::grok_encoder::initialize(0);
@@ -103,7 +103,7 @@ fn assert_imf_red(codestream: &Path, rsiz: u16) {
 fn an_imf_encode_writes_12_bit_rgb_under_the_rsiz_it_was_given() {
     let rsiz = test_rsiz();
     let dir = tempfile::tempdir().unwrap();
-    let result = encode_one(rsiz, false, dir.path());
+    let result = encode_one(rsiz, None, dir.path());
     assert!(result.success, "IMF encode failed: {}", result.error);
     assert_imf_red(&dir.path().join("frame_00000000.j2c"), rsiz);
 }
@@ -111,7 +111,7 @@ fn an_imf_encode_writes_12_bit_rgb_under_the_rsiz_it_was_given() {
 #[test]
 fn an_imf_encode_refuses_the_xyz_transform() {
     let dir = tempfile::tempdir().unwrap();
-    let result = encode_one(test_rsiz(), true, dir.path());
+    let result = encode_one(test_rsiz(), Some(2.2), dir.path());
     assert!(!result.success, "an IMF X'Y'Z' encode has to be refused");
     assert!(
         result.error.contains("X'Y'Z'"),
@@ -223,14 +223,14 @@ fn a_held_still_is_encoded_under_the_imf_rsiz() {
     );
 
     let held = dir.path().join("held");
-    let hold = |apply_xyz_transform| StillHold {
+    let hold = |xyz_source_gamma| StillHold {
         image: &image,
         frames: 2,
         fps: FrameRate::whole(24),
         width: WIDTH,
         height: HEIGHT,
         filters: &[],
-        apply_xyz_transform,
+        xyz_source_gamma,
         rsiz,
         encode_threads: 0,
         colour_transform: None,
@@ -238,12 +238,12 @@ fn a_held_still_is_encoded_under_the_imf_rsiz() {
         watermark: None,
         out_dir: &held,
     };
-    build_still_frames(&hold(false)).expect("IMF still encode");
+    build_still_frames(&hold(None)).expect("IMF still encode");
     assert_imf_red(&held.join("frame_00000000.j2c"), rsiz);
     assert_imf_red(&held.join("frame_00000001.j2c"), rsiz);
 
     let refused =
-        build_still_frames(&hold(true)).expect_err("an IMF X'Y'Z' hold has to be refused");
+        build_still_frames(&hold(Some(2.2))).expect_err("an IMF X'Y'Z' hold has to be refused");
     assert!(
         refused.contains("X'Y'Z'"),
         "the refusal has to name the transform: {refused}"

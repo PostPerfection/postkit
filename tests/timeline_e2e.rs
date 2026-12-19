@@ -1075,7 +1075,7 @@ fn a_single_picture_with_alpha_encodes_over_black() {
         width: WIDTH,
         height: HEIGHT,
         filters: &[],
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         rsiz: postkit::encode::default_rsiz(),
         encode_threads: 0,
         colour_transform: None,

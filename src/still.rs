@@ -96,9 +96,9 @@ pub struct StillHold<'a> {
     /// ffmpeg filters the picture plan resolved to, applied while the image
     /// decodes.
     pub filters: &'a [String],
-    /// The compressor's own Rec.709 to X'Y'Z' pass. Off when the image is
-    /// already X'Y'Z', or when `colour_transform` converts it instead.
-    pub apply_xyz_transform: bool,
+    /// Gamma for the compressor's own Rec.709 to X'Y'Z' pass. None when the
+    /// image is already X'Y'Z', or when `colour_transform` converts it instead.
+    pub xyz_source_gamma: Option<f32>,
     /// The Rsiz the held codestreams declare: cinema 2K, cinema 4K, or an IMF
     /// profile with its levels from [`crate::j2k::imf_rsiz`].
     pub rsiz: u16,
@@ -166,7 +166,7 @@ pub fn build_still_frames_with_fades(
         width,
         height,
         filters,
-        apply_xyz_transform,
+        xyz_source_gamma,
         rsiz,
         encode_threads,
         colour_transform,
@@ -190,7 +190,7 @@ pub fn build_still_frames_with_fades(
 
     let params = CompressParams {
         edit_rate: fps,
-        apply_xyz_transform: *apply_xyz_transform,
+        xyz_source_gamma: *xyz_source_gamma,
         profile: *rsiz,
         encode_threads: *encode_threads,
         source_preparation: SourcePreparation {
@@ -388,7 +388,7 @@ mod tests {
             width: 2048,
             height: 1080,
             filters: &[],
-            apply_xyz_transform: true,
+            xyz_source_gamma: Some(crate::colour::REC709_GAMMA),
             rsiz: crate::encode::default_rsiz(),
             encode_threads: 0,
             colour_transform: None,

@@ -1535,7 +1535,7 @@ mod tests {
             irreversible: true,
             compression_ratio: DCI_COMPRESSION_RATIO,
             mct: false,
-            apply_xyz_transform: false,
+            xyz_source_gamma: None,
             profile,
             num_resolutions,
             ..crate::grok_encoder::CompressParams::default()
@@ -1640,7 +1640,7 @@ mod tests {
             irreversible: true,
             compression_ratio: DCI_COMPRESSION_RATIO,
             mct: false,
-            apply_xyz_transform: false,
+            xyz_source_gamma: None,
             profile: CINEMA_2K_PROFILE,
             num_resolutions: DCI_RESOLUTIONS,
             ..crate::grok_encoder::CompressParams::default()

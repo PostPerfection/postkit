@@ -111,7 +111,7 @@ fn make_real_j2c(w: u32, h: u32, profile: u16) -> Vec<u8> {
         irreversible: false,
         compression_ratio: 1.0,
         mct: false,
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         profile,
         num_resolutions: 3,
         ..postkit::grok_encoder::CompressParams::default()

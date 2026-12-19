@@ -158,7 +158,7 @@ fn the_resumable_encode_runs_its_decode_lut() {
         &dir.path().join("j2k"),
         &postkit::grok_encoder::CompressParams {
             edit_rate: FrameRate::whole(FRAME_RATE),
-            apply_xyz_transform: false,
+            xyz_source_gamma: None,
             ..postkit::grok_encoder::CompressParams::default()
         },
         FRAMES,

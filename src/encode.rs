@@ -240,13 +240,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// What colour the source frames carry when they reach the J2K compressor.
 ///
 /// The compressor's own DCDM X'Y'Z' transform is applied if and only if this is
-/// `DisplayRgb`, so essence that a caller later labels ST 2084 PQ or RGB can
-/// never hold frames the encoder transformed itself.
+/// `DisplayRgb` or `DisplayRgbBt1886`, so essence that a caller later labels
+/// ST 2084 PQ or RGB can never hold frames the encoder transformed itself.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum SourceColour {
     /// Display RGB. The compressor runs the DCDM X'Y'Z' transform.
     #[default]
     DisplayRgb,
+    // display Rec.709 RGB graded on a BT.1886 display, the compressor transform runs with gamma 2.4
+    DisplayRgbBt1886,
     /// Display RGB in a space the compressor's own transform does not model
     /// (P3, Rec.2020): postkit converts every frame with that space's matrix
     /// before compression, and the compressor transform stays off.
@@ -273,9 +275,33 @@ pub enum SourceColour {
 }
 
 impl SourceColour {
-    /// Whether the compressor has to run the DCDM X'Y'Z' transform.
-    pub fn applies_xyz_transform(&self) -> bool {
-        matches!(self, SourceColour::DisplayRgb)
+    pub fn is_display_rgb(&self) -> bool {
+        match self {
+            SourceColour::DisplayRgb
+            | SourceColour::DisplayRgbBt1886
+            | SourceColour::DisplayRgbIn(_) => true,
+            SourceColour::DciLut(_)
+            | SourceColour::AlreadyPq
+            | SourceColour::KeepRgb
+            | SourceColour::KeepRgbFrom(_)
+            | SourceColour::KeepRgbAfterLut(_)
+            | SourceColour::HdrDcdm { .. } => false,
+        }
+    }
+
+    pub fn compressor_xyz_source_gamma(&self) -> Option<f32> {
+        match self {
+            SourceColour::DisplayRgb => crate::colour::ColourSpace::Rec709,
+            SourceColour::DisplayRgbBt1886 => crate::colour::ColourSpace::Rec1886,
+            SourceColour::DisplayRgbIn(_)
+            | SourceColour::DciLut(_)
+            | SourceColour::AlreadyPq
+            | SourceColour::KeepRgb
+            | SourceColour::KeepRgbFrom(_)
+            | SourceColour::KeepRgbAfterLut(_)
+            | SourceColour::HdrDcdm { .. } => return None,
+        }
+        .compressor_xyz_source_gamma()
     }
 
     /// The transform postkit runs over each frame before compression, built once
@@ -298,6 +324,7 @@ impl SourceColour {
                 crate::colour::HdrDcdmTransform::new(*source, *source_peak_nits)?,
             )),
             SourceColour::DisplayRgb
+            | SourceColour::DisplayRgbBt1886
             | SourceColour::DciLut(_)
             | SourceColour::AlreadyPq
             | SourceColour::KeepRgb
@@ -310,6 +337,7 @@ impl SourceColour {
         match self {
             SourceColour::DciLut(lut) | SourceColour::KeepRgbAfterLut(lut) => Some(lut),
             SourceColour::DisplayRgb
+            | SourceColour::DisplayRgbBt1886
             | SourceColour::DisplayRgbIn(_)
             | SourceColour::AlreadyPq
             | SourceColour::KeepRgb
@@ -322,6 +350,7 @@ impl SourceColour {
         match self {
             SourceColour::HdrDcdm { source, .. } => Some(*source),
             SourceColour::DisplayRgb
+            | SourceColour::DisplayRgbBt1886
             | SourceColour::DisplayRgbIn(_)
             | SourceColour::DciLut(_)
             | SourceColour::AlreadyPq
@@ -907,7 +936,7 @@ pub(crate) fn compress_params(
         // grok only sizes the per-frame byte budget from this, so the whole rate is enough
         edit_rate: opts.fps,
         profile: opts.rsiz,
-        apply_xyz_transform: opts.source_colour.applies_xyz_transform(),
+        xyz_source_gamma: opts.source_colour.compressor_xyz_source_gamma(),
         encode_threads: opts.encode_threads,
         detect_picture_findings: opts.detect_picture_findings,
         first_output_frame: opts.first_output_frame,
@@ -1446,13 +1475,24 @@ mod tests {
 
     #[test]
     fn only_display_rgb_gets_the_xyz_transform() {
-        assert!(SourceColour::DisplayRgb.applies_xyz_transform());
-        assert!(!SourceColour::AlreadyPq.applies_xyz_transform());
-        assert!(
-            !SourceColour::DciLut(PathBuf::from("/luts/hdr_to_dci.cube")).applies_xyz_transform()
+        assert_eq!(
+            SourceColour::DisplayRgb.compressor_xyz_source_gamma(),
+            Some(2.2)
         );
-        assert!(
-            !SourceColour::DisplayRgbIn(crate::colour::ColourSpace::P3).applies_xyz_transform(),
+        assert_eq!(
+            SourceColour::DisplayRgbBt1886.compressor_xyz_source_gamma(),
+            Some(2.4)
+        );
+        assert_eq!(SourceColour::AlreadyPq.compressor_xyz_source_gamma(), None);
+        assert_eq!(
+            SourceColour::DciLut(PathBuf::from("/luts/hdr_to_dci.cube"))
+                .compressor_xyz_source_gamma(),
+            None
+        );
+        assert_eq!(
+            SourceColour::DisplayRgbIn(crate::colour::ColourSpace::P3)
+                .compressor_xyz_source_gamma(),
+            None,
             "postkit converts a P3 source itself, so the compressor must not"
         );
     }
@@ -1500,8 +1540,8 @@ mod tests {
             ..StreamEncodeOptions::default()
         })
         .unwrap();
-        assert!(
-            !params.apply_xyz_transform,
+        assert_eq!(
+            params.xyz_source_gamma, None,
             "an App 2E picture is RGB, so grok must not convert it"
         );
         assert_eq!(params.profile, rsiz, "the IMF Rsiz reaches the codestreams");
@@ -1519,7 +1559,7 @@ mod tests {
             ..StreamEncodeOptions::default()
         })
         .unwrap();
-        assert!(!kept.apply_xyz_transform);
+        assert_eq!(kept.xyz_source_gamma, None);
         assert!(kept.source_preparation.colour_transform.is_none());
     }
 
@@ -1621,8 +1661,9 @@ mod tests {
     #[test]
     fn an_hdr_master_converts_to_the_addendum_xyz_before_compression() {
         let source = hdr10_source();
-        assert!(
-            !source.applies_xyz_transform(),
+        assert_eq!(
+            source.compressor_xyz_source_gamma(),
+            None,
             "postkit writes the X\"Y\"Z\" itself, so the compressor must not"
         );
         assert!(source.decode_lut().is_none());

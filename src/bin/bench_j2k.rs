@@ -61,7 +61,7 @@ fn base_params(res: &Res) -> CompressParams {
         edit_rate: postkit::encode::FrameRate::whole(24),
         irreversible: true,
         mct: true,
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         source_preparation: Default::default(),
         threads_per_codec: 1,
         encode_threads: 0,

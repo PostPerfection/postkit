@@ -143,8 +143,9 @@ pub struct CompressParams {
     pub irreversible: bool,
     /// Enable MCT (multi-component transform)
     pub mct: bool,
-    /// Apply XYZ colour transform (Rec.709 RGB → DCI X'Y'Z')
-    pub apply_xyz_transform: bool,
+    /// Gamma grok's own Rec.709 RGB → DCI X'Y'Z' transform linearises the
+    /// source with, None to leave the transform off
+    pub xyz_source_gamma: Option<f32>,
     /// What the encoder threads do to each frame before compressing it.
     pub source_preparation: SourcePreparation,
     /// Threads per codec instance (set internally by pipeline)
@@ -179,7 +180,7 @@ pub struct SourcePreparation {
     /// Colour transform postkit runs over each frame, for a source space the
     /// compressor's own transform does not model (P3, Rec.2020), or for a
     /// source that has to reach Rec.709 RGB rather than X'Y'Z'. Setting it
-    /// together with `apply_xyz_transform` converts the frame twice and is
+    /// together with `xyz_source_gamma` converts the frame twice and is
     /// refused. Needs a packed 16-bit frame.
     pub colour_transform: Option<Arc<crate::colour::FrameColourTransform>>,
 }
@@ -345,7 +346,7 @@ impl Default for CompressParams {
             edit_rate: crate::encode::FrameRate::whole(24),
             irreversible: true,
             mct: true,
-            apply_xyz_transform: false,
+            xyz_source_gamma: None,
             source_preparation: SourcePreparation::default(),
             threads_per_codec: 1,
             encode_threads: 0,
@@ -957,7 +958,7 @@ fn encoder_thread_fn(
         let prepared = params.source_preparation.apply(
             &mut frame,
             params.first_output_frame,
-            params.apply_xyz_transform,
+            params.xyz_source_gamma.is_some(),
         );
         phase_clocks.add(EncodePhase::Preparation, prepare_start.elapsed());
 
@@ -1204,7 +1205,7 @@ fn add_noise_up_to_minimum_cinema_size(
         .map_err(|_| "a cinema codestream decoded to more than three components".to_string())?;
 
     let noise_params = CompressParams {
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         ..params.clone()
     };
     let highest = (1i32 << precision) - 1;
@@ -1253,7 +1254,7 @@ fn frame_encoding_shape(
     let mut bits_to_drop = 0u8;
 
     if crate::j2k::J2kProfile::from(params.profile) == crate::j2k::J2kProfile::Imf {
-        if params.apply_xyz_transform {
+        if params.xyz_source_gamma.is_some() {
             return Err(format!(
                 "RSIZ {:#06x} is an IMF profile, whose picture is RGB, so the X'Y'Z' \
                  transform cannot be applied to it",
@@ -1560,7 +1561,10 @@ pub(crate) fn build_cparameters(
         cparams.numgbits = params.num_guard_bits;
         cparams.framerate = params.grok_frame_rate();
         cparams.num_threads = params.threads_per_codec;
-        cparams.apply_xyz_transform = params.apply_xyz_transform;
+        if let Some(gamma) = params.xyz_source_gamma {
+            cparams.apply_xyz_transform = true;
+            cparams.xyz_source_gamma = gamma;
+        }
         cparams.cpu_only = params.cpu_only;
         // Bv2.1 requires a TLM marker in every codestream (libdcp's
         // MISSING_JPEG2000_TLM_MARKER), and grok writes none unless asked
@@ -1764,7 +1768,7 @@ impl Batch {
         let batch_precision = grok_image_precision(rsiz, image_precision);
         // the plugin takes deeper samples only together with its own X'Y'Z' transform
         let rounds_dropped_bits = postkit_builds_the_planes
-            && !params.apply_xyz_transform
+            && params.xyz_source_gamma.is_none()
             && image_precision > batch_precision;
         if rounds_dropped_bits {
             bits_to_drop = image_precision - batch_precision;
@@ -3993,6 +3997,43 @@ mod tests {
                 .flatten()
                 .all(|sample| *sample == 0)
         );
+    }
+
+    #[cfg(feature = "grok-ffi")]
+    #[test]
+    fn the_xyz_transform_linearises_with_the_source_gamma() {
+        initialize(0);
+        // every 16-bit sample of flat_frame(.., 0x80) is 0x8080
+        let code = f64::from(0x8080u16) / f64::from(u16::MAX);
+        let dci_coefficient = 48.0 / 52.37;
+        let luminance_row_sum = 0.212_672_9 + 0.715_152_2 + 0.072_175;
+        for gamma in [2.2f32, 2.4] {
+            let params = CompressParams {
+                irreversible: false,
+                compression_ratio: 1.0,
+                xyz_source_gamma: Some(gamma),
+                ..CompressParams::default()
+            };
+            let mut buf = Vec::new();
+            let bytes = compress_frame_grok(
+                &flat_frame(2048, 1080, 0x80),
+                &params,
+                &AtomicU16::new(0),
+                &LatestRaisedCodestream::default(),
+                &mut buf,
+            )
+            .unwrap();
+            let decoded = crate::grok_decoder::decode(bytes, 0).unwrap();
+            let linear_y = code.powf(f64::from(gamma)) * luminance_row_sum * dci_coefficient;
+            let expected = (linear_y.powf(1.0 / 2.6) * 4095.0).round() as i32;
+            assert!(
+                decoded.components[1]
+                    .iter()
+                    .all(|sample| (sample - expected).abs() <= 1),
+                "gamma {gamma}: Y' {} against {expected}",
+                decoded.components[1][0]
+            );
+        }
     }
 
     #[cfg(feature = "grok-ffi")]

@@ -148,7 +148,7 @@ fn encode_imf_frame(components: [Vec<i32>; 3]) -> Vec<u8> {
         irreversible: false,
         compression_ratio: 1.0,
         mct: false,
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         profile: imf_rsiz(profile, levels),
         num_resolutions: 3,
         ..postkit::grok_encoder::CompressParams::default()
@@ -518,7 +518,7 @@ fn encode_ycbcr422_frame() -> Vec<u8> {
         irreversible: false,
         compression_ratio: 1.0,
         mct: false,
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         profile: imf_rsiz(profile, levels),
         num_resolutions: 3,
         ..postkit::grok_encoder::CompressParams::default()

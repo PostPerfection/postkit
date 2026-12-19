@@ -62,7 +62,7 @@ fn encode_reversible_run(frames: u64) -> tempfile::TempDir {
         irreversible: false,
         compression_ratio: 1.0,
         mct: false,
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         // a plain codestream: the cinema profiles constrain the raster
         profile: 0,
         num_resolutions: 3,

@@ -54,7 +54,7 @@ fn xyz_codestreams(
         irreversible: false,
         compression_ratio: 1.0,
         mct: false,
-        apply_xyz_transform: false,
+        xyz_source_gamma: None,
         profile,
         num_resolutions: 3,
         ..postkit::grok_encoder::CompressParams::default()

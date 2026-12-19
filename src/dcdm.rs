@@ -372,13 +372,14 @@ fn invert3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 fn source_space(name: &str) -> Result<ColourSpace, String> {
     match name.trim().to_lowercase().as_str() {
         "" | "rec709" | "bt709" | "srgb" => Ok(ColourSpace::Rec709),
+        "rec1886" | "bt1886" => Ok(ColourSpace::Rec1886),
         "p3" | "dcip3" | "dci-p3" | "p3dci" | "smpte431" => Ok(ColourSpace::P3),
         "rec2020" | "bt2020" => Ok(ColourSpace::Rec2020),
         "xyz" | "ciexyz" => Ok(ColourSpace::Xyz),
         "logc" | "logc3" | "arrilogc" => Ok(ColourSpace::LogC),
         other => Err(format!(
             "Unsupported source colour space '{other}' for DCDM conversion. \
-             Use rec709, p3, rec2020, xyz or logc, or supply a 3D LUT that lands in one of those."
+             Use rec709, rec1886, p3, rec2020, xyz or logc, or supply a 3D LUT that lands in one of those."
         )),
     }
 }
