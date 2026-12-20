@@ -226,7 +226,11 @@ pub(super) fn run(
         scheduler.publish_status();
         match commands.recv_timeout(scheduler.next_wait()) {
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(command) => scheduler.handle(command),
+            Ok(command) => {
+                scheduler.handle(command);
+                // pump reads the codestreams around a sought frame, and polls show the old position until it returns
+                scheduler.publish_status();
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
     }

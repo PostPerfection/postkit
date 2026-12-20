@@ -1786,6 +1786,49 @@ fn a_directory_of_codestreams_plays_one_frame_per_file() {
     );
 }
 
+// fifos block their reader until a writer opens them
+#[cfg(unix)]
+#[test]
+fn a_seek_reports_its_position_while_the_frames_there_are_still_read() {
+    use std::os::unix::ffi::OsStrExt;
+    const SIZE: u32 = 32;
+    const FILES: usize = 1000;
+    const TARGET: usize = 900;
+    let directory = tempfile::tempdir().unwrap();
+    let codestream = flat_codestreams(SIZE, SIZE, 1, CINEMA_2K_PROFILE).remove(0);
+    for index in 0..FILES {
+        std::fs::write(
+            directory.path().join(format!("{index:04}.j2c")),
+            &codestream,
+        )
+        .unwrap();
+    }
+    let player = loaded_player(directory.path());
+    assert!(
+        player.lookahead_frames() < TARGET,
+        "the target frame is cached already"
+    );
+    let slow_frame = directory.path().join(format!("{TARGET:04}.j2c"));
+    std::fs::remove_file(&slow_frame).unwrap();
+    let fifo_path = std::ffi::CString::new(slow_frame.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) },
+        0,
+        "mkfifo"
+    );
+
+    let target_seconds = TARGET as f64 / f64::from(FRAMES_PER_SECOND);
+    player.seek_absolute(target_seconds);
+    let deadline = Instant::now() + PATIENCE;
+    while player.position() != Some(target_seconds) && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    let reported = player.position();
+    // the player thread joins on drop, so its read has to finish first
+    std::fs::write(&slow_frame, &codestream).unwrap();
+    assert_eq!(reported, Some(target_seconds));
+}
+
 #[test]
 fn encrypted_essence_will_not_load_without_a_key() {
     const SIZE: u32 = 64;
