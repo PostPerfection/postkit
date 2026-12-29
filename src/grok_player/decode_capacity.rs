@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+#[cfg(feature = "jpeg2000")]
 use std::time::Instant;
 
 // a reading averages this many recent decodes
@@ -7,6 +8,7 @@ const SAMPLE_WINDOW: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodePath {
     Cpu,
+    #[cfg(feature = "jpeg2000")]
     Device,
 }
 
@@ -16,9 +18,12 @@ pub(super) struct DecodeCapacity {
     since_generation: u64,
     // one worker's seconds per frame, both eyes of a stereo frame counted
     cpu_frame_seconds: VecDeque<f64>,
+    #[cfg(feature = "jpeg2000")]
     // seconds per frame between results from a device that had more frames to pull
     device_frame_seconds: VecDeque<f64>,
+    #[cfg(feature = "jpeg2000")]
     last_device_return: Option<Instant>,
+    #[cfg(feature = "jpeg2000")]
     // the device had more frames to pull when the last result came back
     device_busy_since_last_return: bool,
     latest: Option<DecodePath>,
@@ -44,8 +49,11 @@ impl DecodeCapacity {
             workers,
             since_generation: 0,
             cpu_frame_seconds: VecDeque::new(),
+            #[cfg(feature = "jpeg2000")]
             device_frame_seconds: VecDeque::new(),
+            #[cfg(feature = "jpeg2000")]
             last_device_return: None,
+            #[cfg(feature = "jpeg2000")]
             device_busy_since_last_return: false,
             latest: None,
         }
@@ -67,6 +75,7 @@ impl DecodeCapacity {
         self.latest = Some(DecodePath::Cpu);
     }
 
+    #[cfg(feature = "jpeg2000")]
     pub fn record_device_return(
         &mut self,
         generation: u64,
@@ -95,6 +104,7 @@ impl DecodeCapacity {
             DecodePath::Cpu => mean(&self.cpu_frame_seconds, fewest)
                 .filter(|seconds| *seconds > 0.0)
                 .map(|seconds| self.workers as f64 / seconds),
+            #[cfg(feature = "jpeg2000")]
             DecodePath::Device => mean(&self.device_frame_seconds, fewest)
                 .filter(|seconds| *seconds > 0.0)
                 .map(|seconds| 1.0 / seconds),
@@ -105,6 +115,7 @@ impl DecodeCapacity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "jpeg2000")]
     use std::time::Duration;
 
     const WORKERS: usize = 4;
@@ -154,6 +165,7 @@ mod tests {
         assert_eq!(capacity.frames_per_second(), Some(80.0));
     }
 
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn the_device_reads_only_the_gaps_it_spent_busy() {
         let mut capacity = DecodeCapacity::new(WORKERS);

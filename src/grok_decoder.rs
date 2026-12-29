@@ -188,37 +188,141 @@ fn decompress(
 /// stride may carry.
 #[cfg(feature = "grok-ffi")]
 unsafe fn read_image(image: &grokj2k_sys::grk_image) -> Result<DecodedFrame, String> {
-    let count = image.numcomps as usize;
-    if count < DCI_COMPONENT_COUNT {
-        return Err(format!(
-            "a picture frame has {DCI_COMPONENT_COUNT} components, this codestream has {count}"
-        ));
-    }
     if image.comps.is_null() {
         return Err("grok reported components but the array is null".to_string());
     }
-
-    let picture = unsafe {
-        std::slice::from_raw_parts(image.comps as *const grokj2k_sys::grk_image_comp, count)
+    let comps = unsafe {
+        std::slice::from_raw_parts(
+            image.comps as *const grokj2k_sys::grk_image_comp,
+            image.numcomps as usize,
+        )
     };
-    let picture = &picture[..DCI_COMPONENT_COUNT];
-    for (index, comp) in picture.iter().enumerate() {
-        if !matches!(comp.dx, 1 | SUBSAMPLING_FACTOR) || !matches!(comp.dy, 1 | SUBSAMPLING_FACTOR)
-        {
+    let mut planes = Vec::with_capacity(comps.len());
+    for (index, comp) in comps.iter().enumerate() {
+        if comp.data.is_null() {
+            return Err(format!("component {index} carries no samples"));
+        }
+        let mut samples = Vec::with_capacity(comp.w as usize * comp.h as usize);
+        for row in 0..comp.h as usize {
+            unsafe {
+                extend_row(
+                    &mut samples,
+                    comp,
+                    row * comp.stride as usize,
+                    comp.w as usize,
+                )
+            }
+            .map_err(|e| format!("component {index}: {e}"))?;
+        }
+        planes.push(DecodedPlane {
+            width: comp.w,
+            height: comp.h,
+            horizontal_subsampling: comp.dx,
+            vertical_subsampling: comp.dy,
+            precision: comp.prec,
+            signed: comp.sgnd,
+            samples,
+        });
+    }
+    frame_from_planes(planes)
+}
+
+#[cfg(feature = "excalibur")]
+pub fn decode(codestream: Vec<u8>, reduce: u8) -> Result<DecodedFrame, String> {
+    decode_on_cpu(codestream, reduce, 0)
+}
+
+#[cfg(feature = "excalibur")]
+pub fn decode_on_cpu(
+    codestream: Vec<u8>,
+    reduce: u8,
+    num_threads: u32,
+) -> Result<DecodedFrame, String> {
+    use excalibur::Threads;
+
+    if codestream.is_empty() {
+        return Err("cannot decode an empty codestream".to_string());
+    }
+    let threads = match num_threads {
+        0 => Threads::Shared,
+        1 => Threads::Serial,
+        count => Threads::Count(count as usize),
+    };
+    excalibur::with_threads(threads, || decode_planes(&codestream, reduce))
+        .map_err(|e| format!("excalibur could not decode the codestream: {e}"))
+        .and_then(frame_from_planes)
+}
+
+#[cfg(feature = "excalibur")]
+fn decode_planes(codestream: &[u8], reduce: u8) -> excalibur::Result<Vec<DecodedPlane>> {
+    let document = excalibur::Document::parse(codestream)?;
+    let view = excalibur::api::View {
+        reduce: u32::from(reduce),
+        ..Default::default()
+    };
+    let mut planes = Vec::new();
+    for (index, component) in document.info().components.iter().enumerate() {
+        let (width, height) = document.view_size(&view, Some(index))?;
+        planes.push(DecodedPlane {
+            width,
+            height,
+            horizontal_subsampling: component.dx,
+            vertical_subsampling: component.dy,
+            precision: component.precision,
+            signed: component.signed,
+            samples: vec![0; width as usize * height as usize],
+        });
+    }
+    let mut samples: Vec<&mut [i32]> = planes
+        .iter_mut()
+        .map(|plane| plane.samples.as_mut_slice())
+        .collect();
+    // excalibur returns the damage it decoded around, not an error
+    let damage = document.decode_view_planes(codestream, &view, &mut samples)?;
+    match damage.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(planes),
+    }
+}
+
+#[cfg(feature = "jpeg2000")]
+struct DecodedPlane {
+    width: u32,
+    height: u32,
+    horizontal_subsampling: u8,
+    vertical_subsampling: u8,
+    precision: u8,
+    signed: bool,
+    samples: Vec<i32>,
+}
+
+#[cfg(feature = "jpeg2000")]
+fn frame_from_planes(mut picture: Vec<DecodedPlane>) -> Result<DecodedFrame, String> {
+    if picture.len() < DCI_COMPONENT_COUNT {
+        return Err(format!(
+            "a picture frame has {DCI_COMPONENT_COUNT} components, this codestream has {}",
+            picture.len()
+        ));
+    }
+    picture.truncate(DCI_COMPONENT_COUNT);
+    let precision = picture[0].precision;
+    let width = picture.iter().map(|plane| plane.width).max().unwrap_or(0);
+    let height = picture.iter().map(|plane| plane.height).max().unwrap_or(0);
+    for (index, plane) in picture.iter().enumerate() {
+        let (dx, dy) = (plane.horizontal_subsampling, plane.vertical_subsampling);
+        if !matches!(dx, 1 | SUBSAMPLING_FACTOR) || !matches!(dy, 1 | SUBSAMPLING_FACTOR) {
             return Err(format!(
-                "component {index} is subsampled {}x{}, and a picture is 4:4:4, 4:2:2 or 4:2:0",
-                comp.dx, comp.dy
+                "component {index} is subsampled {dx}x{dy}, and a picture is 4:4:4, 4:2:2 or 4:2:0"
             ));
         }
-        if comp.sgnd {
+        if plane.signed {
             return Err(format!(
                 "component {index} is signed, which a picture is not"
             ));
         }
-        if comp.data.is_null() {
-            return Err(format!("component {index} carries no samples"));
-        }
-        if comp.prec != picture[0].prec {
+        let covers_frame =
+            plane.width * u32::from(dx) >= width && plane.height * u32::from(dy) >= height;
+        if plane.precision != precision || !covers_frame {
             return Err(
                 "the components disagree on size or precision, so they cannot be one picture"
                     .to_string(),
@@ -226,63 +330,44 @@ unsafe fn read_image(image: &grokj2k_sys::grk_image) -> Result<DecodedFrame, Str
         }
     }
 
-    let width = picture.iter().map(|comp| comp.w).max().unwrap_or(0);
-    let height = picture.iter().map(|comp| comp.h).max().unwrap_or(0);
     let mut components = Vec::with_capacity(DCI_COMPONENT_COUNT);
     let mut chroma_subsampled = false;
-    for (index, comp) in picture.iter().enumerate() {
-        let covers_frame = comp.w * u32::from(comp.dx) >= width
-            && comp.h * u32::from(comp.dy) >= height
-            && comp.w <= width
-            && comp.h <= height;
-        if !covers_frame {
-            return Err(
-                "the components disagree on size or precision, so they cannot be one picture"
-                    .to_string(),
-            );
-        }
-
-        let (plane_width, plane_height) = (comp.w as usize, comp.h as usize);
-        let stride = comp.stride as usize;
-        let mut plane = Vec::with_capacity(plane_width * plane_height);
-        for row in 0..plane_height {
-            unsafe { extend_row(&mut plane, comp, row * stride, plane_width) }
-                .map_err(|e| format!("component {index}: {e}"))?;
-        }
-
+    for plane in picture {
+        let (plane_width, plane_height) = (plane.width as usize, plane.height as usize);
+        let mut samples = plane.samples;
         if plane_width < width as usize {
-            plane = upsample_columns(&plane, plane_width, plane_height, width as usize);
+            samples = upsample_columns(&samples, plane_width, plane_height, width as usize);
             chroma_subsampled = true;
         }
         if plane_height < height as usize {
-            plane = upsample_rows(&plane, width as usize, plane_height, height as usize);
+            samples = upsample_rows(&samples, width as usize, plane_height, height as usize);
             chroma_subsampled = true;
         }
-        components.push(plane);
+        components.push(samples);
     }
 
     Ok(DecodedFrame {
         width,
         height,
-        precision: picture[0].prec,
+        precision,
         components,
         chroma_subsampled,
     })
 }
 
 /// The only subsampling factor read here, horizontally or vertically.
-#[cfg(any(feature = "grok-ffi", test))]
+#[cfg(any(feature = "jpeg2000", test))]
 const SUBSAMPLING_FACTOR: u8 = 2;
 
 /// The mean of two samples, rounded up at the half.
-#[cfg(any(feature = "grok-ffi", test))]
+#[cfg(any(feature = "jpeg2000", test))]
 fn rounded_mean(left: i32, right: i32) -> i32 {
     (left + right + 1) / 2
 }
 
 /// A plane at double width: output sample 2i is input i, 2i+1 the mean of i and
 /// i+1, and the last one repeats its own sample.
-#[cfg(any(feature = "grok-ffi", test))]
+#[cfg(any(feature = "jpeg2000", test))]
 fn upsample_columns(plane: &[i32], width: usize, height: usize, out_width: usize) -> Vec<i32> {
     let mut out = vec![0i32; out_width * height];
     let step = usize::from(SUBSAMPLING_FACTOR);
@@ -306,7 +391,7 @@ fn upsample_columns(plane: &[i32], width: usize, height: usize, out_width: usize
 }
 
 /// [`upsample_columns`] down the rows instead.
-#[cfg(any(feature = "grok-ffi", test))]
+#[cfg(any(feature = "jpeg2000", test))]
 fn upsample_rows(plane: &[i32], width: usize, height: usize, out_height: usize) -> Vec<i32> {
     let mut out = vec![0i32; width * out_height];
     let step = usize::from(SUBSAMPLING_FACTOR);
@@ -368,32 +453,31 @@ unsafe fn extend_row(
     Ok(())
 }
 
-/// Refusal when postkit was built without the `grok-ffi` feature.
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn decode(codestream: Vec<u8>, reduce: u8) -> Result<DecodedFrame, String> {
     decode_on_cpu(codestream, reduce, 0)
 }
 
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn decode_on_cpu(
     _codestream: Vec<u8>,
     _reduce: u8,
     _num_threads: u32,
 ) -> Result<DecodedFrame, String> {
-    Err("postkit was built without the `grok-ffi` feature, so it cannot decode JPEG 2000".into())
+    Err("postkit was built without a JPEG 2000 codec feature, so it cannot decode JPEG 2000".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const CINEMA_4K_FIXTURE: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/cinema4k_grey_4096x2160.j2c"
     ));
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_4k_fixture_decodes_on_the_shared_pool() {
         crate::grok_encoder::initialize(0);
@@ -401,7 +485,7 @@ mod tests {
         assert_eq!((frame.width, frame.height), (4096, 2160));
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_4k_fixture_decodes_on_one_thread() {
         crate::grok_encoder::initialize(0);
@@ -409,7 +493,7 @@ mod tests {
         assert_eq!((frame.width, frame.height), (4096, 2160));
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_4k_fixture_decodes_reduced() {
         crate::grok_encoder::initialize(0);
@@ -500,20 +584,20 @@ mod tests {
     }
 
     /// Where the chroma planes step from one flat side to the other.
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const CHROMA_EDGE_COLUMN: usize = 32;
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const YCBCR_FRAME: (u32, u32) = (128, 72);
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const MID_GREY_12BIT: i32 = 2048;
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const CHROMA_LOW_12BIT: i32 = 1024;
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const CHROMA_HIGH_12BIT: i32 = 3072;
 
     /// A losslessly encoded 4:2:2 codestream: flat mid-grey luma, and chroma
     /// planes that step from low to high halfway across.
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn encode_ycbcr422_frame() -> Vec<u8> {
         let (width, height) = YCBCR_FRAME;
         let chroma_width = width as usize / 2;
@@ -550,7 +634,7 @@ mod tests {
         .expect("a 4:2:2 frame compresses")
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_422_codestream_decodes_with_its_chroma_upsampled() {
         let (width, height) = YCBCR_FRAME;

@@ -1617,7 +1617,7 @@ mod tests {
         assert_eq!(format_minutes_seconds(3600.0), "60m0s");
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn the_video_encode_logs_the_pixel_format_it_decodes_to() {
         let directory = tempfile::tempdir().unwrap();

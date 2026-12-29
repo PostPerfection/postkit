@@ -1204,7 +1204,7 @@ where
 mod tests {
     use super::*;
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn write_noise_tiff(path: &Path, seed: u32) {
         let (w, h) = (128u32, 128u32);
         let mut state = seed;
@@ -1221,7 +1221,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn encode_tiffs(
         frames: &[PathBuf],
         output: &Path,
@@ -1243,7 +1243,7 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_tiff_sequence_honours_the_ratio_and_the_cap() {
         let dir = tempfile::tempdir().unwrap();
@@ -1300,7 +1300,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_tiff_sequence_compresses_only_the_frames_it_is_given() {
         let dir = tempfile::tempdir().unwrap();
@@ -1339,7 +1339,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn an_unreadable_still_fails_the_run_by_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -1363,7 +1363,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn the_lut_source_needs_ffmpeg_so_a_tiff_sequence_refuses_it() {
         let dir = tempfile::tempdir().unwrap();

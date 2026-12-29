@@ -107,6 +107,15 @@ install grok first (cmake, e.g. to `~/bin/grok`), then put its `lib/pkgconfig` o
 `PKG_CONFIG_PATH` and its `lib` on `LD_LIBRARY_PATH`. CI does this in a cached
 "Setup grok" step; see `.github/workflows/ci.yml`.
 
+`excalibur` uses the excalibur codec instead of grok, and the two features
+exclude each other. `Cargo.toml` finds it by a path that resolves from
+`dcpwizard/extern/postkit`, to `GeoLang/excalibur` beside the directory dcpwizard
+is in. Its GPU plugin is built from excalibur's `extern/grok-gpu-plugin` with
+`GPUP_BUILD_SHARED=ON` and is looked up as `libgpup.so` under `GRK_PLUGIN_PATH`,
+or next to the executable when that is unset. The pipeline's encodes and the
+player's full resolution decodes run on the device. Decode calls outside the
+player run on the CPU. The GPU tests run with `--features excalibur-gpu`.
+
 The stills, sound, DCDM and Dolby Vision paths, the probes and the test fixtures
 run the ffmpeg and ffprobe programs, 8 or later, from `PATH`, built with libzimg
 for the `zscale` filter. Homebrew and conda-forge build without it. macOS CI

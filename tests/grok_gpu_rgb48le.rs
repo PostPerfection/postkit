@@ -8,7 +8,7 @@
 //! reproducible run to run, so a code stream comparison would fail on frames
 //! that carry the same picture.
 
-#![cfg(feature = "grok-gpu")]
+#![cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
 
 use postkit::encode::{
     EncodeResult, SourceColour, StreamEncodeOptions, default_rsiz, encode_tiff_sequence_inprocess,
@@ -81,6 +81,13 @@ fn cases() -> Vec<Case> {
             label: "cinema with the X'Y'Z' transform on",
             rsiz: default_rsiz(),
             source_colour: SourceColour::DisplayRgb,
+            encoder_input_pixel_format: "rgb48le",
+            same_picture: true,
+        },
+        Case {
+            label: "cinema from a BT.1886 source",
+            rsiz: default_rsiz(),
+            source_colour: SourceColour::DisplayRgbBt1886,
             encoder_input_pixel_format: "rgb48le",
             same_picture: true,
         },

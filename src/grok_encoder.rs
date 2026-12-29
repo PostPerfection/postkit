@@ -13,8 +13,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[cfg(feature = "excalibur")]
+mod excalibur_codec;
+#[cfg(feature = "excalibur")]
+mod excalibur_gpu;
 #[cfg(feature = "ffmpeg")]
 mod video_pipeline;
+#[cfg(feature = "excalibur")]
+use excalibur_codec::compress_frame_once;
+#[cfg(feature = "excalibur")]
+pub use excalibur_codec::compress_yuv422_frame;
+#[cfg(feature = "excalibur")]
+pub(crate) use excalibur_gpu::active_device;
+#[cfg(feature = "excalibur")]
+use excalibur_gpu::{Batch, BatchInput, submit_frame_to_batch};
+#[cfg(feature = "excalibur")]
+pub use excalibur_gpu::{
+    accelerated_frames, gpu_active, use_cpu, use_gpu, use_gpu_with_authentication,
+};
 #[cfg(feature = "ffmpeg")]
 pub use video_pipeline::{
     encode_video_pipeline, encode_video_pipeline_resumable,
@@ -759,7 +775,7 @@ where
         }
         pending_first_frame = Some(frame);
     }
-    let batch_shape = batch.as_ref().map(Batch::shape);
+    let batch_input = batch.as_ref().map(Batch::input);
 
     // every encoder thread narrows its rate search from whichever frame finished last
     let slope_hint = AtomicU16::new(0);
@@ -789,7 +805,7 @@ where
                         &cancel,
                         &params,
                         &phase_clocks,
-                        batch_shape,
+                        batch_input,
                         slope_hint,
                         latest_raised,
                     );
@@ -925,7 +941,7 @@ fn fail_pipeline(
 /// Per-thread encoder function. Pops frames from the queue, compresses them
 /// in-process via Grok FFI, and sends encoded data to the writer channel.
 ///
-/// With `batch_shape` set the thread submits each frame to the accelerator
+/// With `batch_input` set the thread submits each frame to the accelerator
 /// plugin's running batch instead, and the batch's callback is what sends the
 /// codestream to the writer channel.
 #[allow(clippy::too_many_arguments)]
@@ -938,13 +954,13 @@ fn encoder_thread_fn(
     cancel: &AtomicBool,
     params: &CompressParams,
     phase_clocks: &PhaseClocks,
-    batch_shape: Option<BatchShape>,
+    batch_input: Option<&BatchInput>,
     slope_hint: &AtomicU16,
     latest_raised: &LatestRaisedCodestream,
 ) {
     // Pre-allocate output buffer once per thread and reuse across frames
     let buf_size = 2048 * 1080 * 3 * 2; // max 2K frame uncompressed size
-    let mut output_buf = match batch_shape {
+    let mut output_buf = match batch_input {
         Some(_) => Vec::new(),
         None => vec![0u8; buf_size],
     };
@@ -973,8 +989,8 @@ fn encoder_thread_fn(
         }
 
         let encode_start = std::time::Instant::now();
-        let compressed = match batch_shape {
-            Some(shape) => submit_frame_to_batch(&frame, shape).map(|()| None),
+        let compressed = match batch_input {
+            Some(input) => submit_frame_to_batch(&frame, input).map(|()| None),
             None => compress_frame_grok(&frame, params, slope_hint, latest_raised, &mut output_buf)
                 .map(Some),
         };
@@ -1010,7 +1026,7 @@ fn encoder_thread_fn(
 // ─── Grok FFI compression ──────────────────────────────────────────────────
 
 /// How grok sizes one codestream.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 pub(crate) enum Allocation {
     /// grok's rate/distortion curve at this ratio, with a non-zero `max_bytes` a hard ceiling.
     Ratio { ratio: f64, max_bytes: u64 },
@@ -1020,25 +1036,25 @@ pub(crate) enum Allocation {
 }
 
 /// The bit depth the cinema profiles' picture is written at.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const CINEMA_SAMPLE_PRECISION: u8 = 12;
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const GROK_IMAGE_COMPONENTS: u64 = 3;
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const BITS_PER_BYTE: u64 = 8;
 
 /// The cinema profiles encode 3 components at 12 bits, and grok measures its
 /// compression ratio against that rather than against the samples it was given.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn cinema_raw_frame_bytes(width: u32, height: u32) -> u64 {
     width as u64 * height as u64 * GROK_IMAGE_COMPONENTS * CINEMA_SAMPLE_PRECISION as u64
         / BITS_PER_BYTE
 }
 
 // grok budgets numcomps * prec * pixels / (ratio * 8), so a byte target becomes that ratio
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn rate_allocation(frame: &RawFrame, params: &CompressParams) -> Result<Allocation, String> {
     let cap = params.codestream_byte_cap;
     let Some(target) = params.target_codestream_bytes else {
@@ -1062,7 +1078,7 @@ fn rate_allocation(frame: &RawFrame, params: &CompressParams) -> Result<Allocati
 /// Safety: requires `grk_initialize()` to have been called once globally.
 /// Each call creates a codec, compresses to a memory buffer, and cleans up.
 /// The `output_buf` is a reusable scratch buffer to avoid per-frame allocation.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn compress_frame_grok(
     frame: &RawFrame,
     params: &CompressParams,
@@ -1074,7 +1090,7 @@ fn compress_frame_grok(
     raise_to_minimum_cinema_size(codestream, params, latest_raised)
 }
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn compress_frame_at_any_size(
     frame: &RawFrame,
     params: &CompressParams,
@@ -1109,28 +1125,28 @@ fn compress_frame_at_any_size(
 }
 
 // a Dolby DSS200 crashes on a cinema frame smaller than this
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const MINIMUM_CINEMA_CODESTREAM_BYTES: usize = 16384;
 
 // every frame of a black run compresses to the same codestream
 type LatestRaisedCodestream = Mutex<Option<(Vec<u8>, Arc<OnceLock<Result<Vec<u8>, String>>>)>>;
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const SMALLEST_NOISE_RANGE: u32 = 2;
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const NOISE_RANGE_LIMIT: u32 = 16;
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const NOISE_SEED: u32 = 42;
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const NOISE_MULTIPLIER: u32 = 1_664_525;
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const NOISE_INCREMENT: u32 = 1_013_904_223;
 // the low bits of this generator repeat every few samples
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const NOISE_LOW_BITS_DROPPED: u32 = 16;
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn rate_budget_bytes(width: u32, height: u32, params: &CompressParams) -> u64 {
     let by_rate = params.target_codestream_bytes.unwrap_or(
         (cinema_raw_frame_bytes(width, height) as f64 / params.compression_ratio) as u64,
@@ -1140,7 +1156,7 @@ fn rate_budget_bytes(width: u32, height: u32, params: &CompressParams) -> u64 {
         .map_or(by_rate, |cap| cap.min(by_rate))
 }
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn add_noise(components: &mut [Vec<i32>; 3], range: u32, highest: i32) {
     let mut state = NOISE_SEED;
     for component in components {
@@ -1155,7 +1171,7 @@ fn add_noise(components: &mut [Vec<i32>; 3], range: u32, highest: i32) {
     }
 }
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn raise_to_minimum_cinema_size(
     codestream: Vec<u8>,
     params: &CompressParams,
@@ -1188,7 +1204,7 @@ fn raise_to_minimum_cinema_size(
         .clone()
 }
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn add_noise_up_to_minimum_cinema_size(
     codestream: Vec<u8>,
     params: &CompressParams,
@@ -1237,12 +1253,12 @@ fn add_noise_up_to_minimum_cinema_size(
 }
 
 /// The bit depth IMF App 2E picture is written at.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const IMF_SAMPLE_PRECISION: u8 = 12;
 
 /// The rsiz the codestream carries, the precision the grok image is built at
 /// and how far each source sample is shifted down to reach it.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn frame_encoding_shape(
     frame: &RawFrame,
     params: &CompressParams,
@@ -1399,8 +1415,38 @@ unsafe fn build_grok_image(
 }
 
 /// How many luma samples wide one chroma sample is in 4:2:2.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 pub const CHROMA_HORIZONTAL_SUBSAMPLING: u32 = 2;
+
+// width, height and the horizontal and vertical subsampling of each plane
+#[cfg(feature = "jpeg2000")]
+type PlaneShape = (u32, u32, u8, u8);
+
+#[cfg(feature = "jpeg2000")]
+fn yuv422_plane_shapes(
+    planes: [&[i32]; 3],
+    width: u32,
+    height: u32,
+) -> Result<[PlaneShape; 3], String> {
+    let chroma_width = width.div_ceil(CHROMA_HORIZONTAL_SUBSAMPLING);
+    let shape = [
+        (width, height, 1u8, 1u8),
+        (chroma_width, height, CHROMA_HORIZONTAL_SUBSAMPLING as u8, 1),
+        (chroma_width, height, CHROMA_HORIZONTAL_SUBSAMPLING as u8, 1),
+    ];
+    for (index, (plane, (plane_width, plane_height, _, _))) in planes.iter().zip(shape).enumerate()
+    {
+        let samples = plane_width as usize * plane_height as usize;
+        if plane.len() != samples {
+            return Err(format!(
+                "plane {index} holds {} samples, not the {samples} a {width}x{height} 4:2:2 \
+                 frame is",
+                plane.len()
+            ));
+        }
+    }
+    Ok(shape)
+}
 
 /// One codestream from a 4:2:2 YCbCr frame: three planes at `precision` bits
 /// with the chroma pair at half width, the shape ST 2067-21 allows for App 2E
@@ -1419,24 +1465,7 @@ pub fn compress_yuv422_frame(
     use grokj2k_sys::*;
     use std::ptr;
 
-    let chroma_width = width.div_ceil(CHROMA_HORIZONTAL_SUBSAMPLING);
-    let shape = [
-        (width, height, 1u8, 1u8),
-        (chroma_width, height, CHROMA_HORIZONTAL_SUBSAMPLING as u8, 1),
-        (chroma_width, height, CHROMA_HORIZONTAL_SUBSAMPLING as u8, 1),
-    ];
-    for (index, (plane, (plane_width, plane_height, _, _))) in planes.iter().zip(shape).enumerate()
-    {
-        let samples = plane_width as usize * plane_height as usize;
-        if plane.len() != samples {
-            return Err(format!(
-                "plane {index} holds {} samples, not the {samples} a {width}x{height} 4:2:2 \
-                 frame is",
-                plane.len()
-            ));
-        }
-    }
-
+    let shape = yuv422_plane_shapes(planes, width, height)?;
     let rsiz = crate::j2k::rsiz_for_raster(params.profile, width, height)?;
     let allocation = Allocation::Ratio {
         ratio: params.compression_ratio,
@@ -1636,7 +1665,7 @@ fn compress_frame_once(
     }
 }
 
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 fn compress_frame_grok(
     _frame: &RawFrame,
     _params: &CompressParams,
@@ -1644,7 +1673,7 @@ fn compress_frame_grok(
     _latest_raised: &LatestRaisedCodestream,
     _output_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
-    Err("grok-ffi feature not enabled — cannot use in-process encoder".to_string())
+    Err("no JPEG 2000 codec feature is enabled, so nothing can encode in process".to_string())
 }
 
 // ─── the accelerator plugin's in-memory batch ─────────────────────────────────
@@ -1652,8 +1681,7 @@ fn compress_frame_grok(
 /// The frame shape one batch was begun with. Every frame submitted to it has to
 /// match, and the encoder threads build their grok image from it.
 #[cfg(feature = "grok-ffi")]
-#[derive(Clone, Copy)]
-struct BatchShape {
+struct BatchInput {
     width: u32,
     height: u32,
     /// what the grok image the encoder threads build carries
@@ -1663,13 +1691,12 @@ struct BatchShape {
     rounds_dropped_bits: bool,
 }
 
-#[cfg(not(feature = "grok-ffi"))]
-#[derive(Clone, Copy)]
-enum BatchShape {}
+#[cfg(not(feature = "jpeg2000"))]
+enum BatchInput {}
 
 /// What the plugin's callback threads need to hand a finished codestream to the
 /// writer thread. One of these is shared by every callback thread.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 struct BatchCollector {
     params: CompressParams,
     latest_raised: LatestRaisedCodestream,
@@ -1681,12 +1708,32 @@ struct BatchCollector {
 
 /// How many frames the player's decode batches have handed back, which
 /// `grk_plugin_accelerated_frames` leaves out.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 static BATCH_ACCELERATED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 pub(crate) fn count_batch_accelerated_frame() {
     BATCH_ACCELERATED_FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(feature = "jpeg2000")]
+impl BatchCollector {
+    fn collect(&self, index: u64, codestream: Result<Vec<u8>, String>) {
+        let raised = codestream
+            .and_then(|data| raise_to_minimum_cinema_size(data, &self.params, &self.latest_raised));
+        match raised {
+            // the writer stops receiving only after it has recorded its own error
+            Ok(data) => {
+                let _ = self.writer_tx.send(EncodedFrame { data, index });
+            }
+            Err(e) => fail_pipeline(
+                &self.error_flag,
+                &self.first_error,
+                &self.input_queue,
+                format!("Encode failed frame {index}: {e}"),
+            ),
+        }
+    }
 }
 
 /// Runs on the plugin's threads, concurrently with itself and with the encoder
@@ -1701,31 +1748,12 @@ unsafe extern "C" fn batch_frame_callback(
     let collector = unsafe { &*(user as *const BatchCollector) };
     let index = frame_user as u64;
 
-    if length == 0 || codestream.is_null() {
-        fail_pipeline(
-            &collector.error_flag,
-            &collector.first_error,
-            &collector.input_queue,
-            format!("Encode failed frame {index}: the batch returned no codestream"),
-        );
-        return;
-    }
-
-    let data = unsafe { std::slice::from_raw_parts(codestream, length) }.to_vec();
-    let data = match raise_to_minimum_cinema_size(data, &collector.params, &collector.latest_raised)
-    {
-        Ok(data) => data,
-        Err(e) => {
-            fail_pipeline(
-                &collector.error_flag,
-                &collector.first_error,
-                &collector.input_queue,
-                format!("Encode failed frame {index}: {e}"),
-            );
-            return;
-        }
+    let codestream = if length == 0 || codestream.is_null() {
+        Err("the batch returned no codestream".to_string())
+    } else {
+        Ok(unsafe { std::slice::from_raw_parts(codestream, length) }.to_vec())
     };
-    let _ = collector.writer_tx.send(EncodedFrame { data, index });
+    collector.collect(index, codestream);
 }
 
 /// One run of the accelerator plugin's in-memory batch. Dropping it after
@@ -1733,7 +1761,7 @@ unsafe extern "C" fn batch_frame_callback(
 /// held for the whole batch.
 #[cfg(feature = "grok-ffi")]
 struct Batch {
-    shape: BatchShape,
+    input: BatchInput,
     /// the plugin reads both of these until `end` returns
     _parameters: Box<grokj2k_sys::grk_cparameters>,
     _collector: Box<BatchCollector>,
@@ -1741,7 +1769,7 @@ struct Batch {
     _lease: crate::device_lease::EncodeLease<'static>,
 }
 
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 enum Batch {}
 
 #[cfg(feature = "grok-ffi")]
@@ -1833,7 +1861,7 @@ impl Batch {
                     "grok's accelerator plugin batch is running"
                 );
                 Ok(Some(Self {
-                    shape: BatchShape {
+                    input: BatchInput {
                         width: frame.width(),
                         height: frame.height(),
                         image_precision,
@@ -1863,8 +1891,8 @@ impl Batch {
         }
     }
 
-    fn shape(&self) -> BatchShape {
-        self.shape
+    fn input(&self) -> &BatchInput {
+        &self.input
     }
 
     /// Drain the batch. Every submitted frame has reached the callback when
@@ -1879,7 +1907,7 @@ impl Batch {
     }
 }
 
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 impl Batch {
     fn begin(
         _frame: &RawFrame,
@@ -1892,7 +1920,7 @@ impl Batch {
         Ok(None)
     }
 
-    fn shape(&self) -> BatchShape {
+    fn input(&self) -> &BatchInput {
         match *self {}
     }
 
@@ -1909,7 +1937,7 @@ impl Batch {
 ///
 /// Every ask starts a batch, so a run asks at most once per candidate source.
 /// `false` unless the plugin is switched on: nothing else takes these sources.
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 pub fn plugin_takes_frame(shape_only: &RawFrame, params: &CompressParams) -> bool {
     if !plugin_enabled_for(params) {
         return false;
@@ -1935,13 +1963,13 @@ pub fn plugin_takes_frame(shape_only: &RawFrame, params: &CompressParams) -> boo
     }
 }
 
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn plugin_takes_frame(_shape_only: &RawFrame, _params: &CompressParams) -> bool {
     false
 }
 
 // grok budgets from the 12 bit image its cinema transform emits, not the frame's depth
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn grok_image_precision(rsiz: u16, image_precision: u8) -> u8 {
     let cinema = matches!(
         crate::j2k::J2kProfile::from(rsiz),
@@ -2105,12 +2133,12 @@ unsafe fn build_rgb48le_grok_image(
 /// Hand one frame to the running batch. Blocks while the plugin's pipeline is
 /// full, which is what paces the encoder threads.
 #[cfg(feature = "grok-ffi")]
-fn submit_frame_to_batch(frame: &RawFrame, shape: BatchShape) -> Result<(), String> {
-    if frame.width() != shape.width || frame.height() != shape.height {
+fn submit_frame_to_batch(frame: &RawFrame, input: &BatchInput) -> Result<(), String> {
+    if frame.width() != input.width || frame.height() != input.height {
         return Err(format!(
             "the batch was begun at {}x{} and this frame is {}x{}",
-            shape.width,
-            shape.height,
+            input.width,
+            input.height,
             frame.width(),
             frame.height()
         ));
@@ -2135,9 +2163,9 @@ fn submit_frame_to_batch(frame: &RawFrame, shape: BatchShape) -> Result<(), Stri
             } => build_rgb48le_grok_image(data, *width, *height, *precision)?,
             _ => build_grok_image(
                 frame,
-                shape.image_precision,
-                shape.bits_to_drop,
-                shape.rounds_dropped_bits,
+                input.image_precision,
+                input.bits_to_drop,
+                input.rounds_dropped_bits,
             )?,
         };
         let frame_user = frame.index() as usize as *mut std::ffi::c_void;
@@ -2150,9 +2178,9 @@ fn submit_frame_to_batch(frame: &RawFrame, shape: BatchShape) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(not(feature = "grok-ffi"))]
-fn submit_frame_to_batch(_frame: &RawFrame, shape: BatchShape) -> Result<(), String> {
-    match shape {}
+#[cfg(not(feature = "jpeg2000"))]
+fn submit_frame_to_batch(_frame: &RawFrame, input: &BatchInput) -> Result<(), String> {
+    match *input {}
 }
 
 /// Initialize the Grok library. Must be called once before using the encoder.
@@ -2167,7 +2195,7 @@ pub fn initialize(num_threads: u32) {
     }
 }
 
-#[cfg(all(feature = "grok-ffi", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(feature = "jpeg2000", target_os = "linux", target_env = "gnu"))]
 fn keep_freed_heap_memory() {
     const NEVER_TRIM: libc::c_int = -1;
     const TOP_PAD_BYTES: libc::c_int = 256 * 1024 * 1024;
@@ -2178,19 +2206,24 @@ fn keep_freed_heap_memory() {
 }
 
 #[cfg(all(
-    feature = "grok-ffi",
+    feature = "jpeg2000",
     not(all(target_os = "linux", target_env = "gnu"))
 ))]
 fn keep_freed_heap_memory() {}
 
-/// Stub when grok-ffi is not enabled.
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(feature = "excalibur")]
+pub fn initialize(num_threads: u32) {
+    keep_freed_heap_memory();
+    excalibur::set_threads(num_threads as usize);
+}
+
+#[cfg(not(feature = "jpeg2000"))]
 pub fn initialize(_num_threads: u32) {}
 
 // ─── grok's accelerator plugin ────────────────────────────────────────────────
 
 #[cfg(all(
-    feature = "grok-ffi",
+    feature = "jpeg2000",
     any(test, target_os = "linux", target_os = "macos")
 ))]
 #[derive(Debug, Clone)]
@@ -2201,26 +2234,43 @@ enum PackagedGpuPluginLayout {
     MacOsBundleExecutableDirectory,
 }
 
-#[cfg(all(feature = "grok-ffi", any(test, target_os = "linux")))]
-const LINUX_GPU_PLUGIN_FILE_NAME: &str = "libgrokj2k_plugin.so";
-#[cfg(all(feature = "grok-ffi", any(test, target_os = "linux")))]
+#[cfg(all(feature = "jpeg2000", any(test, target_os = "linux")))]
+const LINUX_GPU_PLUGIN_FILE_NAME: &str = if cfg!(feature = "excalibur") {
+    "libgpup.so"
+} else {
+    "libgrokj2k_plugin.so"
+};
+#[cfg(all(feature = "jpeg2000", any(test, target_os = "linux")))]
 const LINUX_LIBRARY_DIRECTORY_FROM_EXECUTABLE: &str = "../lib";
-#[cfg(all(feature = "grok-ffi", any(test, target_os = "macos")))]
-const MACOS_GPU_PLUGIN_FILE_NAME: &str = "libgrokj2k_plugin.dylib";
+#[cfg(all(feature = "jpeg2000", any(test, target_os = "macos")))]
+const MACOS_GPU_PLUGIN_FILE_NAME: &str = if cfg!(feature = "excalibur") {
+    "libgpup.dylib"
+} else {
+    "libgrokj2k_plugin.dylib"
+};
+#[cfg(all(feature = "excalibur", target_os = "linux"))]
+const GPU_PLUGIN_FILE_NAME: &str = LINUX_GPU_PLUGIN_FILE_NAME;
+#[cfg(all(feature = "excalibur", target_os = "macos"))]
+const GPU_PLUGIN_FILE_NAME: &str = MACOS_GPU_PLUGIN_FILE_NAME;
+#[cfg(all(
+    feature = "excalibur",
+    not(any(target_os = "linux", target_os = "macos"))
+))]
+const GPU_PLUGIN_FILE_NAME: &str = "gpup.dll";
 
-#[cfg(all(feature = "grok-ffi", target_os = "linux"))]
+#[cfg(all(feature = "jpeg2000", target_os = "linux"))]
 fn packaged_gpu_plugin_layout(application_directory_name: &str) -> PackagedGpuPluginLayout {
     PackagedGpuPluginLayout::LinuxApplicationLibraryDirectory {
         application_directory_name: application_directory_name.to_string(),
     }
 }
-#[cfg(all(feature = "grok-ffi", target_os = "macos"))]
+#[cfg(all(feature = "jpeg2000", target_os = "macos"))]
 fn packaged_gpu_plugin_layout(_application_directory_name: &str) -> PackagedGpuPluginLayout {
     PackagedGpuPluginLayout::MacOsBundleExecutableDirectory
 }
 
 #[cfg(all(
-    feature = "grok-ffi",
+    feature = "jpeg2000",
     any(test, target_os = "linux", target_os = "macos")
 ))]
 fn packaged_gpu_plugin_file_name(layout: &PackagedGpuPluginLayout) -> &'static str {
@@ -2235,7 +2285,7 @@ fn packaged_gpu_plugin_file_name(layout: &PackagedGpuPluginLayout) -> &'static s
 }
 
 #[cfg(all(
-    feature = "grok-ffi",
+    feature = "jpeg2000",
     any(test, target_os = "linux", target_os = "macos")
 ))]
 fn packaged_gpu_plugin_directory(
@@ -2260,7 +2310,7 @@ fn packaged_gpu_plugin_directory(
     }
 }
 
-#[cfg(all(feature = "grok-ffi", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "jpeg2000", any(target_os = "linux", target_os = "macos")))]
 pub fn set_packaged_gpu_plugin_path(application_directory_name: &str) {
     if std::env::var_os("GRK_PLUGIN_PATH").is_some() {
         return;
@@ -2284,10 +2334,7 @@ pub fn set_packaged_gpu_plugin_path(application_directory_name: &str) {
 }
 
 // no Windows package ships the plugin
-#[cfg(all(
-    feature = "grok-ffi",
-    not(any(target_os = "linux", target_os = "macos"))
-))]
+#[cfg(not(all(feature = "jpeg2000", any(target_os = "linux", target_os = "macos"))))]
 pub fn set_packaged_gpu_plugin_path(_application_directory_name: &str) {}
 
 /// Whether the plugin is switched into grok's compress and decompress calls.
@@ -2325,10 +2372,10 @@ pub fn use_gpu_from_environment() -> Result<(), String> {
     use_gpu_with_authentication(license.as_deref(), registration_url.as_deref(), 0)
 }
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const GPU_PLUGIN_INIT_FAILURE_PREFIX: &str = "GPU plugin: init failed (code ";
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 const GPU_PLUGIN_INIT_FAILURES: &[(&str, &str)] = &[
     (
         "1",
@@ -2357,7 +2404,7 @@ const GPU_PLUGIN_INIT_FAILURES: &[(&str, &str)] = &[
     ),
 ];
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 fn gpu_plugin_failure_text(plugin_message: &str) -> String {
     let failure = plugin_message
         .strip_prefix(GPU_PLUGIN_INIT_FAILURE_PREFIX)
@@ -2503,7 +2550,7 @@ pub fn gpu_active() -> bool {
     ACCELERATOR_ENABLED.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 pub(crate) fn plugin_enabled_for(params: &CompressParams) -> bool {
     gpu_active() && !params.cpu_only
 }
@@ -2517,38 +2564,34 @@ pub fn accelerated_frames() -> u64 {
     routed + BATCH_ACCELERATED_FRAMES.load(Ordering::Relaxed)
 }
 
-/// Stub when grok-ffi is not enabled.
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn use_gpu() -> Result<(), String> {
-    Err("postkit was built without the grok-ffi feature".to_string())
+    Err("this build has no JPEG 2000 codec for the GPU to work with".to_string())
 }
 
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn use_gpu_with_authentication(
     _license: Option<&str>,
     _registration_url: Option<&str>,
     _encode_threads: u32,
 ) -> Result<(), String> {
-    Err("postkit was built without the grok-ffi feature".to_string())
+    Err("this build has no JPEG 2000 codec for the GPU to work with".to_string())
 }
 
-/// Stub when grok-ffi is not enabled.
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn use_cpu() {}
 
-/// Stub when grok-ffi is not enabled.
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn gpu_active() -> bool {
     false
 }
 
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub(crate) fn plugin_enabled_for(_params: &CompressParams) -> bool {
     false
 }
 
-/// Stub when grok-ffi is not enabled.
-#[cfg(not(feature = "grok-ffi"))]
+#[cfg(not(feature = "jpeg2000"))]
 pub fn accelerated_frames() -> u64 {
     0
 }
@@ -2567,7 +2610,7 @@ pub fn contiguous_encoded_frames(dir: &Path) -> u64 {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn plugin_init_failure_codes_read_as_their_cause() {
         assert_eq!(
@@ -2584,7 +2627,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn packaged_gpu_plugin_path(
         layout: PackagedGpuPluginLayout,
         executable: &str,
@@ -2593,7 +2636,7 @@ mod tests {
             .map(|directory| directory.join(packaged_gpu_plugin_file_name(&layout)))
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_linux_package_keeps_the_plugin_in_the_application_library_directory() {
         assert_eq!(
@@ -2603,13 +2646,11 @@ mod tests {
                 },
                 "/usr/bin/dcpwizard",
             ),
-            Some(PathBuf::from(
-                "/usr/bin/../lib/dcpwizard/libgrokj2k_plugin.so"
-            ))
+            Some(Path::new("/usr/bin/../lib/dcpwizard").join(LINUX_GPU_PLUGIN_FILE_NAME))
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_macos_bundle_keeps_the_plugin_beside_the_executable() {
         assert_eq!(
@@ -2617,15 +2658,16 @@ mod tests {
                 PackagedGpuPluginLayout::MacOsBundleExecutableDirectory,
                 "/Applications/DCP Wizard.app/Contents/MacOS/dcpwizard-gui",
             ),
-            Some(PathBuf::from(
-                "/Applications/DCP Wizard.app/Contents/MacOS/libgrokj2k_plugin.dylib"
-            ))
+            Some(
+                Path::new("/Applications/DCP Wizard.app/Contents/MacOS")
+                    .join(MACOS_GPU_PLUGIN_FILE_NAME)
+            )
         );
     }
 
     /// A planar YUV frame is shifted nowhere after the plugin converts it, so
     /// the depth it converts to has to be the depth the code stream carries.
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn the_yuv_conversion_writes_the_code_stream_depth() {
         assert_eq!(PLANAR_YUV_SAMPLE_PRECISION, CINEMA_SAMPLE_PRECISION);
@@ -3039,7 +3081,7 @@ mod tests {
         assert_eq!(params.profile, 0x0003);
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn test_single_frame_compress_speed() {
         // Load a real TIFF frame and benchmark single-frame compress
@@ -3086,7 +3128,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn cinema_profile_survives_16_bit_input() {
         // cinema profiles require 12-bit samples, grok reduces deeper input
@@ -3116,7 +3158,7 @@ mod tests {
         assert_eq!(rsiz, 0x0003, "cinema 2k profile was stripped");
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn grey_frame(width: u32, height: u32) -> RawFrame {
         RawFrame::Packed {
             data: vec![0x80u8; (width * height * 6) as usize],
@@ -3128,7 +3170,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_4k_frame_is_written_under_the_cinema_4k_profile() {
         // grok refuses a 4K frame under the 2K profile
@@ -3157,7 +3199,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_4k_codestream_decodes_back_at_full_resolution() {
         initialize(0);
@@ -3177,7 +3219,7 @@ mod tests {
         assert_eq!(decoded.components[0].len(), 4096 * 2160);
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_frame_past_4k_is_refused_by_name() {
         initialize(0);
@@ -3194,17 +3236,17 @@ mod tests {
     }
 
     // 230 Mbit/s at 24 fps, the shipped default, in bytes per frame
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const DEFAULT_TARGET_BYTES: u64 = 1_197_917;
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const FEATURE_FPS: u32 = 24;
 
     // below this a rate allocation is spending fewer bits than it was asked for
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const TARGET_FLOOR: f64 = 0.97;
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn compress_one_2k_frame_at_the_target(precision: u8, target: u64) -> u64 {
         let frame = noise_frame(0, 2048, 1080, precision);
         initialize(0);
@@ -3225,7 +3267,7 @@ mod tests {
         .len() as u64
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn the_default_bitrate_target_stays_under_the_dci_cap() {
         // noise is incompressible enough to hit the rate ceiling on every frame
@@ -3243,7 +3285,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_12_bit_frame_hits_the_same_target_as_a_16_bit_one() {
         // grok cuts a deeper cinema frame to 12 bits itself, so the target has
@@ -3257,7 +3299,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn an_imf_frame_hits_the_bitrate_target_on_one_codec_thread() {
         // an IMF codestream is one tile part per component, and grok's rate
@@ -3414,7 +3456,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn overlapping_pipelines_share_the_inline_pool() {
         // pipelines resize grok's global pool; unguarded, one pipeline's exit
@@ -3463,7 +3505,7 @@ mod tests {
     /// The producer blocks pushing into the full queue while the encoder
     /// threads compress, and a cancel makes those threads leave without
     /// draining it.
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_cancel_releases_a_producer_blocked_on_the_full_queue() {
         // encode_pipeline queues at most 32 frames
@@ -3540,7 +3582,7 @@ mod tests {
 
     /// One 128x128 frame of noise, incompressible enough that every frame lands
     /// at about the rate ceiling rather than a few header bytes.
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn noise_frame(index: u64, width: u32, height: u32, precision: u8) -> RawFrame {
         let mut state = 7u32.wrapping_add(index as u32).wrapping_mul(2654435761);
         let mask = (1u32 << precision) - 1;
@@ -3559,12 +3601,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn encode_noise_frames(output_dir: &Path, total: u64, cap: Option<u64>) -> PipelineResult {
         encode_noise_frames_at_the_target(output_dir, total, cap, None)
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn encode_noise_frames_at_the_target(
         output_dir: &Path,
         total: u64,
@@ -3600,7 +3642,7 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn largest_codestream(dir: &Path) -> u64 {
         written_codestreams(dir)
             .iter()
@@ -3609,7 +3651,7 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn written_codestreams(dir: &Path) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .unwrap()
@@ -3621,7 +3663,7 @@ mod tests {
         paths
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn the_cap_holds_every_codestream() {
         const TOTAL: u64 = 64;
@@ -3650,7 +3692,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_target_over_the_cap_still_holds_the_cap() {
         const TOTAL: u64 = 8;
@@ -3674,10 +3716,10 @@ mod tests {
     }
 
     // a codestream's own markers already run past this
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const UNMEETABLE_CAP: u64 = 100;
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_cap_grok_cannot_meet_fails_the_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -3695,7 +3737,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_target_grok_cannot_meet_fails_the_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -3711,7 +3753,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn an_imf_encode_at_a_bitrate_writes_no_codestream_over_it() {
         // one codec thread, where grok once wrote about three times the target
@@ -3760,7 +3802,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_generous_cap_encodes_the_same_frames_as_no_cap() {
         const TOTAL: u64 = 8;
@@ -3795,7 +3837,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn flat_frame(width: u32, height: u32, byte: u8) -> RawFrame {
         RawFrame::Packed {
             data: vec![byte; (width * height * 6) as usize],
@@ -3807,7 +3849,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn compress_flat_frame_both_ways(frame: &RawFrame) -> (Vec<u8>, Vec<u8>) {
         initialize(0);
         let params = CompressParams {
@@ -3828,7 +3870,7 @@ mod tests {
         (unpadded, padded)
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_black_cinema_frame_is_raised_to_the_minimum_size() {
         for (width, height) in [(2048u32, 1080u32), (2048, 858), (4096, 2160)] {
@@ -3854,7 +3896,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_frame_at_the_highest_sample_value_is_raised_to_the_minimum_size() {
         let (_, padded) = compress_flat_frame_both_ways(&flat_frame(2048, 1080, 0xff));
@@ -3898,10 +3940,10 @@ mod tests {
     }
 
     // noise below this on a 12-bit black frame cannot be seen
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     const HIGHEST_NOISE_ON_BLACK: i32 = 8;
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn compress_flat_frame_after(byte: u8, latest_raised: &LatestRaisedCodestream) -> Vec<u8> {
         initialize(0);
         let params = CompressParams {
@@ -3918,7 +3960,7 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_repeated_small_frame_is_raised_once() {
         let latest_raised = LatestRaisedCodestream::default();
@@ -3933,7 +3975,7 @@ mod tests {
         assert!(first.len() >= MINIMUM_CINEMA_CODESTREAM_BYTES);
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_different_small_frame_is_not_given_the_previous_frames_codestream() {
         let latest_raised = LatestRaisedCodestream::default();
@@ -3948,7 +3990,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_frame_whose_rate_budget_is_under_the_minimum_keeps_its_size() {
         initialize(0);
@@ -3971,7 +4013,7 @@ mod tests {
         assert_eq!(bytes, unpadded);
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_reversible_cinema_frame_keeps_its_exact_samples() {
         initialize(0);
@@ -3999,7 +4041,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn the_xyz_transform_linearises_with_the_source_gamma() {
         initialize(0);
@@ -4036,7 +4078,40 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
+    #[test]
+    fn the_xyz_transform_fills_a_sixteen_bit_codestream() {
+        initialize(0);
+        let encoded_luminance = |profile| {
+            let params = CompressParams {
+                irreversible: false,
+                compression_ratio: 1.0,
+                xyz_source_gamma: Some(2.2),
+                profile,
+                ..CompressParams::default()
+            };
+            let bytes = compress_frame_grok(
+                &flat_frame(2048, 1080, 0x80),
+                &params,
+                &AtomicU16::new(0),
+                &LatestRaisedCodestream::default(),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            let decoded = crate::grok_decoder::decode(bytes, 0).unwrap();
+            let highest = f64::from((1u32 << decoded.precision) - 1);
+            (
+                decoded.precision,
+                f64::from(decoded.components[1][0]) / highest,
+            )
+        };
+        let (cinema_precision, cinema) = encoded_luminance(crate::j2k::CINEMA_2K_RSIZ);
+        let (plain_precision, plain) = encoded_luminance(0);
+        assert_eq!((cinema_precision, plain_precision), (12, 16));
+        assert!((cinema - plain).abs() < 0.001, "{cinema} against {plain}");
+    }
+
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn an_imf_frame_is_left_at_its_size() {
         initialize(0);
@@ -4067,9 +4142,9 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "grok-ffi"))]
+    #[cfg(not(feature = "jpeg2000"))]
     #[test]
-    fn test_compress_requires_grok_ffi() {
+    fn test_compress_requires_a_codec() {
         let frame = RawFrame::Packed {
             data: vec![0; 6],
             order: SampleOrder::Big,
@@ -4087,7 +4162,7 @@ mod tests {
             &LatestRaisedCodestream::default(),
             &mut output,
         )
-        .expect_err("compression should require grok-ffi");
-        assert!(error.contains("grok-ffi feature not enabled"));
+        .expect_err("compression should require a codec");
+        assert!(error.contains("no JPEG 2000 codec feature"));
     }
 }

@@ -13,7 +13,7 @@
 //! This test needs a machine with the plugin, which is what the `grok-gpu`
 //! feature is for. A missing plugin fails it rather than skipping it.
 
-#![cfg(feature = "grok-gpu")]
+#![cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
 
 use postkit::grok_decoder;
 use postkit::grok_encoder::{
@@ -33,6 +33,13 @@ const TARGET_HEIGHT: u32 = 1080;
 
 // 230 Mbit/s at 24 fps, the shipped default, in bytes per frame
 const TARGET_BYTES: u64 = 1_197_917;
+
+// excalibur decodes on the CPU
+const DEVICE_CALLS_PER_ROUND_TRIP: u64 = if cfg!(feature = "excalibur-gpu") {
+    1
+} else {
+    2
+};
 
 // the fraction of the target the plugin's own allocator has to reach
 const DEVICE_TARGET_FLOOR: f64 = 0.90;
@@ -216,8 +223,8 @@ fn the_device_takes_every_call_after_use_gpu_and_none_after_use_cpu() {
     round_trip_returns_the_source_samples("on the device");
     assert_eq!(
         accelerated_frames(),
-        before_device + FRAME_COUNT * 2,
-        "the device has to have run one compress and one decompress per frame"
+        before_device + FRAME_COUNT * DEVICE_CALLS_PER_ROUND_TRIP,
+        "the device has to have run every call it takes"
     );
 
     a_device_encode_holds_the_byte_target();

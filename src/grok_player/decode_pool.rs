@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::decode_capacity::DecodeCapacity;
-use super::stereo::{EyeArrangement, StereoHalf};
+use super::stereo::StereoHalf;
 use super::timeline::DisplayRender;
-use super::{Command, OPAQUE_ALPHA, RGBA_SAMPLES_PER_PIXEL, RgbaFrame, RgbaSamples};
+use super::{Command, RgbaFrame};
 use crate::grok_decoder::DecodedFrame;
 use crate::preview::{self, Display, FrameRender, Rgb8Frame};
 
@@ -193,6 +193,7 @@ impl FrameCache {
     }
 }
 
+#[cfg(feature = "jpeg2000")]
 enum Popped<T> {
     Job(T),
     Timeout,
@@ -239,7 +240,15 @@ impl<T> JobQueue<T> {
         }
     }
 
-    fn pop_timeout(&self, timeout: Duration) -> Popped<T> {
+    fn close(&self) {
+        *self.jobs.lock().unwrap() = None;
+        self.ready.notify_all();
+    }
+}
+
+#[cfg(feature = "jpeg2000")]
+impl<T> JobQueue<T> {
+    fn pop_timeout(&self, timeout: std::time::Duration) -> Popped<T> {
         let mut jobs = self.jobs.lock().unwrap();
         loop {
             let Some(queue) = jobs.as_mut() else {
@@ -301,11 +310,6 @@ impl<T> JobQueue<T> {
             .unwrap()
             .as_ref()
             .is_none_or(|queue| queue.is_empty())
-    }
-
-    fn close(&self) {
-        *self.jobs.lock().unwrap() = None;
-        self.ready.notify_all();
     }
 }
 
@@ -394,6 +398,9 @@ impl DecodePool {
             })
             .collect();
         let device_stopped = Arc::new(AtomicBool::new(false));
+        #[cfg(not(feature = "jpeg2000"))]
+        let (device_queue, device_thread) = (None, None);
+        #[cfg(feature = "jpeg2000")]
         let (device_queue, device_thread) =
             device::start(&cpu_queue, &cache, &capacity, &finished, &device_stopped);
         DecodePool {
@@ -670,12 +677,19 @@ fn to_eight_bits(code: i32, precision: u8) -> u8 {
 
 // the plugin's in-memory decode batch: its workers pull frames from the device queue,
 // its threads hand decoded planes back, one backend thread begins and ends the batch
+#[cfg(feature = "jpeg2000")]
 mod device {
+    use super::super::stereo::EyeArrangement;
+    use super::super::{OPAQUE_ALPHA, RGBA_SAMPLES_PER_PIXEL, RgbaSamples};
+    #[cfg(feature = "excalibur")]
+    use super::excalibur_batch::Batch;
+    #[cfg(feature = "grok-ffi")]
+    use super::grok_batch::Batch;
     use super::*;
     use crate::device_lease::{DEVICE_LEASE, PlaybackLease};
     use crate::preview_colour::DisplayTransform;
-    use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     // how often the backend looks for an encode waiting on the device or a stalled tail
     const POLL: Duration = Duration::from_millis(100);
@@ -715,14 +729,13 @@ mod device {
     ) -> (Option<Arc<JobQueue<DecodeJob>>>, Option<JoinHandle<()>>) {
         let queue = JobQueue::new();
         let backend = Backend {
-            state: Box::new(CallbackState {
+            state: Arc::new(CallbackState {
                 queue: queue.clone(),
                 cpu_queue: cpu_queue.clone(),
                 cache: cache.clone(),
                 capacity: capacity.clone(),
                 finished: finished.clone(),
                 pull_open: AtomicBool::new(false),
-                rgb8_on_device: AtomicBool::new(false),
                 batch_render: Mutex::new(None),
                 batch_device_colour: Mutex::new(DeviceColour::Cpu),
                 in_flight: AtomicUsize::new(0),
@@ -740,7 +753,7 @@ mod device {
     }
 
     // what the plugin's pull and frame callbacks need, one per pool
-    struct CallbackState {
+    pub(super) struct CallbackState {
         queue: Arc<JobQueue<DecodeJob>>,
         cpu_queue: Arc<JobQueue<DecodeJob>>,
         cache: Arc<Mutex<FrameCache>>,
@@ -748,8 +761,6 @@ mod device {
         finished: Sender<Command>,
         // false makes every pull return false, which ends the plugin's workers
         pull_open: AtomicBool,
-        // the device hands back packed 8 bit RGB frames instead of the codestream's planes
-        rgb8_on_device: AtomicBool,
         // the render the running batch began with
         batch_render: Mutex<Option<DisplayRender>>,
         // what the running batch asked the device to colour DCP frames with
@@ -759,24 +770,45 @@ mod device {
     }
 
     // travels through the plugin as the frame's user pointer and owns the bytes it reads
-    struct FrameContext {
+    pub(super) struct FrameContext {
         generation: u64,
         frame_index: u64,
         reduce: u8,
         render: DisplayRender,
         mxf: PathBuf,
-        codestream: Vec<u8>,
+        pub codestream: Vec<u8>,
         display: Arc<Display>,
         stereo: Option<StereoHalf>,
         deep_colour: bool,
     }
 
+    pub(super) enum DevicePicture {
+        // the codestream's own samples, coloured on the calling thread
+        Planes(DecodedFrame),
+        Coloured(RgbaFrame),
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct DisplayTables<'a> {
+        pub transfer: &'a [f32],
+        pub matrix: Option<&'a [f32; 9]>,
+        pub output_thresholds: Option<&'a [f32]>,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum BatchColour<'a> {
+        Codestream,
+        BuiltInSrgb,
+        Tables(DisplayTables<'a>),
+    }
+
     struct RunningBatch {
+        batch: Batch,
         _lease: PlaybackLease<'static>,
     }
 
     struct Backend {
-        state: Box<CallbackState>,
+        state: Arc<CallbackState>,
         batch: Option<RunningBatch>,
         device_stopped: Arc<AtomicBool>,
         // the plugin declined this generation's shape, its frames stay on the cpu
@@ -919,83 +951,74 @@ mod device {
                 .and_then(|transform| transform.matrix)
                 .map(row_major);
             let device_colour = device_colour(shape);
-            let app2e_transform = app2e.as_ref().map(|transform| {
-                device_display_transform(&transform.transfer, gamut_matrix.as_ref(), None)
+            let app2e_tables = app2e.as_ref().map(|transform| DisplayTables {
+                transfer: &transform.transfer,
+                matrix: gamut_matrix.as_ref(),
+                output_thresholds: None,
             });
-            // the tables only have to outlive the begin call
-            #[cfg(all(feature = "icc", grok_display_output_thresholds))]
+            #[cfg(all(feature = "icc", device_output_thresholds))]
             let profile_tables = device_colour.profile_tables();
-            #[cfg(all(feature = "icc", grok_display_output_thresholds))]
-            let profile_transform = profile_tables.as_ref().map(|tables| {
-                device_display_transform(
-                    &tables.transfer,
-                    Some(&tables.matrix),
-                    Some(&tables.output_thresholds),
-                )
-            });
-            #[cfg(not(all(feature = "icc", grok_display_output_thresholds)))]
-            let profile_transform = None;
-            let display_transform = app2e_transform.or(profile_transform);
-            let built_in_srgb = matches!(device_colour, DeviceColour::BuiltInSrgb);
+            #[cfg(all(feature = "icc", device_output_thresholds))]
+            let display_tables =
+                app2e_tables.or(profile_tables.as_ref().map(|tables| DisplayTables {
+                    transfer: &tables.transfer,
+                    matrix: Some(&tables.matrix),
+                    output_thresholds: Some(&tables.output_thresholds),
+                }));
+            #[cfg(not(all(feature = "icc", device_output_thresholds)))]
+            let display_tables = app2e_tables;
+            let colour = match display_tables {
+                Some(tables) => BatchColour::Tables(tables),
+                None if matches!(device_colour, DeviceColour::BuiltInSrgb) => {
+                    BatchColour::BuiltInSrgb
+                }
+                None => BatchColour::Codestream,
+            };
             // the plugin's workers pull inside begin, so the render is on record first
             *self.state.batch_render.lock().unwrap() = Some(shape.render);
             *self.state.batch_device_colour.lock().unwrap() = device_colour;
-            let mut rgb8_on_device = false;
-            let info = grokj2k_sys::grk_plugin_batch_decompress_memory_info {
-                codestream: shape.codestream.as_ptr(),
-                codestream_length: shape.codestream.len(),
-                pull: Some(pull_frame),
-                callback: Some(frame_callback),
-                user: self.state.as_ref() as *const CallbackState as *mut c_void,
-                srgb8_output: built_in_srgb,
-                display_transform: display_transform
-                    .as_ref()
-                    .map_or(std::ptr::null(), |transform| transform as *const _),
-                rgb8_on_device: &mut rgb8_on_device,
+            let begun = Batch::begin(&self.state, &shape.codestream, colour);
+            let batch = match begun {
+                Ok(Some(batch)) => batch,
+                declined => {
+                    self.state.pull_open.store(false, Ordering::Release);
+                    *self.state.batch_render.lock().unwrap() = None;
+                    if let Err(e) = declined {
+                        tracing::warn!("the GPU plugin failed to start a decode batch: {e}");
+                    }
+                    return Begin::Declined;
+                }
             };
-            match unsafe { grokj2k_sys::grk_plugin_batch_decompress_memory_begin(info) } {
-                0 => {
-                    self.state
-                        .rgb8_on_device
-                        .store(rgb8_on_device, Ordering::Release);
-                    eprintln!(
-                        "grok player: device batch open, colour on the {}",
-                        if rgb8_on_device { "device" } else { "cpu" }
-                    );
-                    self.batch = Some(RunningBatch { _lease: lease });
-                    self.last_fallback = None;
-                    self.returned_at_last_poll = self.state.returned.load(Ordering::Acquire);
-                    self.idle_polls = 0;
-                    Begin::Running
+            eprintln!(
+                "grok player: device batch open, colour on the {}",
+                if batch.rgb8_on_device() {
+                    "device"
+                } else {
+                    "cpu"
                 }
-                1 => {
-                    self.state.pull_open.store(false, Ordering::Release);
-                    *self.state.batch_render.lock().unwrap() = None;
-                    Begin::Declined
-                }
-                code => {
-                    self.state.pull_open.store(false, Ordering::Release);
-                    *self.state.batch_render.lock().unwrap() = None;
-                    tracing::warn!(
-                        "grok's accelerator plugin failed to start a decode batch: \
-                         grk_plugin_batch_decompress_memory_begin returned {code}"
-                    );
-                    Begin::Declined
-                }
-            }
+            );
+            self.batch = Some(RunningBatch {
+                batch,
+                _lease: lease,
+            });
+            self.last_fallback = None;
+            self.returned_at_last_poll = self.state.returned.load(Ordering::Acquire);
+            self.idle_polls = 0;
+            Begin::Running
         }
 
         // every pulled frame has reached the frame callback when this returns; jobs
         // still queued wait for the next batch or go to the cpu when an encode holds it
         fn end_batch(&mut self) {
-            if self.batch.take().is_none() {
+            let Some(RunningBatch { batch, _lease }) = self.batch.take() else {
                 return;
-            }
+            };
             self.state.pull_open.store(false, Ordering::Release);
             *self.state.batch_render.lock().unwrap() = None;
             self.state.queue.wake_all();
             // the plugin hands back the frames of a device that stopped, then returns false
-            if !unsafe { grokj2k_sys::grk_plugin_batch_decompress_memory_end() } {
+            if let Err(e) = batch.end() {
+                tracing::warn!("the GPU plugin's decode batch: {e}");
                 self.device_stopped.store(true, Ordering::Release);
             }
             eprintln!("grok player: device batch closed");
@@ -1045,7 +1068,7 @@ mod device {
         Cpu,
         BuiltInSrgb,
         // a monitor profile's matrix and output curves, which grok without output thresholds cannot take
-        #[cfg(all(feature = "icc", grok_display_output_thresholds))]
+        #[cfg(all(feature = "icc", device_output_thresholds))]
         Profile(Arc<Display>),
     }
 
@@ -1054,7 +1077,7 @@ mod device {
             match (self, other) {
                 (DeviceColour::Cpu, DeviceColour::Cpu) => true,
                 (DeviceColour::BuiltInSrgb, DeviceColour::BuiltInSrgb) => true,
-                #[cfg(all(feature = "icc", grok_display_output_thresholds))]
+                #[cfg(all(feature = "icc", device_output_thresholds))]
                 (DeviceColour::Profile(this), DeviceColour::Profile(that)) => {
                     Arc::ptr_eq(this, that)
                 }
@@ -1062,7 +1085,7 @@ mod device {
             }
         }
 
-        #[cfg(all(feature = "icc", grok_display_output_thresholds))]
+        #[cfg(all(feature = "icc", device_output_thresholds))]
         fn profile_tables(&self) -> Option<crate::colour::DeviceDisplayTables> {
             let DeviceColour::Profile(display) = self else {
                 return None;
@@ -1080,34 +1103,295 @@ mod device {
         }
         match &*job.display {
             Display::Srgb(_) => DeviceColour::BuiltInSrgb,
-            #[cfg(all(feature = "icc", grok_display_output_thresholds))]
+            #[cfg(all(feature = "icc", device_output_thresholds))]
             Display::Icc(_) => DeviceColour::Profile(job.display.clone()),
-            #[cfg(all(feature = "icc", not(grok_display_output_thresholds)))]
+            #[cfg(all(feature = "icc", not(device_output_thresholds)))]
             Display::Icc(_) => DeviceColour::Cpu,
+        }
+    }
+
+    impl CallbackState {
+        // runs on the plugin's worker threads, several at once, blocking while the queue is empty
+        pub(super) fn next_frame(&self) -> Option<FrameContext> {
+            let job = loop {
+                let job = self.queue.pop_while_open(&self.pull_open)?;
+                // the batch holds one render's transform
+                let batch_render = *self.batch_render.lock().unwrap();
+                if batch_render.is_some_and(|render| render != job.render) {
+                    self.cpu_queue.push(job);
+                    continue;
+                }
+                let same_colour =
+                    device_colour(&job).same_as(&self.batch_device_colour.lock().unwrap());
+                if !same_colour {
+                    // the backend ends this batch and begins one for the new display transform
+                    self.pull_open.store(false, Ordering::Release);
+                    self.queue.push_front(job);
+                    return None;
+                }
+                break job;
+            };
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            Some(FrameContext {
+                generation: job.generation,
+                frame_index: job.frame_index,
+                reduce: job.reduce,
+                render: job.render,
+                mxf: job.mxf,
+                codestream: job.codestream,
+                display: job.display,
+                stereo: job.stereo,
+                deep_colour: job.deep_colour,
+            })
+        }
+
+        // runs on the plugin's threads, concurrently with itself, None for a frame the device refused
+        pub(super) fn finish_frame(
+            &self,
+            context: FrameContext,
+            picture: Option<Result<DevicePicture, String>>,
+        ) {
+            match picture {
+                None => self.cpu_queue.push(context.into_job()),
+                Some(picture) => {
+                    // colour runs here, on the plugin's thread: a queued copy of the planes is
+                    // 84 MB a 4K frame and the pipeline runs ahead of the colour workers
+                    let rendered = picture.and_then(|picture| match picture {
+                        DevicePicture::Coloured(frame) => Ok(frame),
+                        DevicePicture::Planes(decoded) => render_decoded(
+                            &decoded,
+                            context.render,
+                            &context.mxf,
+                            &context.display,
+                            context.deep_colour,
+                        ),
+                    });
+                    if rendered.is_ok() {
+                        crate::grok_encoder::count_batch_accelerated_frame();
+                    }
+                    // the plugin holds its last frames back while no pull has more for it
+                    let more_work = !self.queue.is_empty();
+                    self.capacity.lock().unwrap().record_device_return(
+                        context.generation,
+                        Instant::now(),
+                        jobs_per_frame(context.stereo.as_ref()),
+                        more_work,
+                    );
+                    if let Some(cached) = cached_frame(context.stereo.as_ref(), rendered) {
+                        self.cache.lock().unwrap().store(
+                            context.generation,
+                            context.frame_index,
+                            context.reduce,
+                            cached,
+                        );
+                        let _ = self.finished.send(Command::DecodeFinished);
+                    }
+                }
+            }
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.returned.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn opaque_rgba(data: &[u8], width: u32, height: u32, stride: usize) -> RgbaFrame {
+        let row_bytes = width as usize * RGB_COMPONENT_COUNT;
+        let mut rgba =
+            Vec::with_capacity(width as usize * height as usize * RGBA_SAMPLES_PER_PIXEL);
+        for row in data.chunks(stride).take(height as usize) {
+            for colour in row[..row_bytes].as_chunks::<RGB_COMPONENT_COUNT>().0 {
+                rgba.extend_from_slice(colour);
+                rgba.push(OPAQUE_ALPHA);
+            }
+        }
+        RgbaFrame {
+            width,
+            height,
+            samples: RgbaSamples::Eight(rgba),
+            eyes: EyeArrangement::Single,
+        }
+    }
+}
+
+#[cfg(feature = "excalibur")]
+mod excalibur_batch {
+    use super::device::{BatchColour, CallbackState, DevicePicture, FrameContext, opaque_rgba};
+    use super::*;
+    use excalibur::gpu::{DecodeBatch, DecodeColour, DecodeQueue, Picture};
+
+    pub(super) struct Batch(DecodeBatch);
+
+    impl Batch {
+        pub fn begin(
+            state: &Arc<CallbackState>,
+            codestream: &[u8],
+            colour: BatchColour,
+        ) -> Result<Option<Self>, String> {
+            let Some(device) = crate::grok_encoder::active_device() else {
+                return Ok(None);
+            };
+            let colour = match colour {
+                BatchColour::Codestream => DecodeColour::Codestream,
+                BatchColour::BuiltInSrgb => DecodeColour::Srgb,
+                BatchColour::Tables(tables) => DecodeColour::Display {
+                    transfer: tables.transfer,
+                    matrix: tables.matrix,
+                    output_thresholds: tables.output_thresholds,
+                },
+            };
+            let batch = device
+                .begin_decode(codestream, colour, PlayerQueue(state.clone()))
+                .map_err(|e| e.to_string())?;
+            Ok(batch.map(Batch))
+        }
+
+        pub fn rgb8_on_device(&self) -> bool {
+            self.0.rgb8_on_device()
+        }
+
+        pub fn end(self) -> Result<(), String> {
+            self.0.end().map_err(|e| e.to_string())
+        }
+    }
+
+    impl AsRef<[u8]> for FrameContext {
+        fn as_ref(&self) -> &[u8] {
+            &self.codestream
+        }
+    }
+
+    struct PlayerQueue(Arc<CallbackState>);
+
+    impl DecodeQueue for PlayerQueue {
+        type Frame = FrameContext;
+
+        fn next(&self) -> Option<FrameContext> {
+            self.0.next_frame()
+        }
+
+        fn finished(&self, frame: FrameContext, picture: Option<Picture>) {
+            let picture = picture.map(|picture| Ok(device_picture(picture)));
+            self.0.finish_frame(frame, picture);
+        }
+    }
+
+    fn device_picture(picture: Picture) -> DevicePicture {
+        // the samples are the plugin's until the frame is finished, so they are copied here
+        match picture {
+            Picture::Rgb8 {
+                width,
+                height,
+                data,
+                stride,
+            } => DevicePicture::Coloured(opaque_rgba(data, width, height, stride)),
+            Picture::Planes {
+                width,
+                height,
+                precision,
+                planes,
+                stride,
+            } => DevicePicture::Planes(DecodedFrame {
+                width,
+                height,
+                precision,
+                components: planes
+                    .iter()
+                    .map(|plane| {
+                        plane
+                            .chunks(stride)
+                            .flat_map(|row| &row[..width as usize])
+                            .copied()
+                            .collect()
+                    })
+                    .collect(),
+                chroma_subsampled: false,
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "grok-ffi")]
+mod grok_batch {
+    use super::device::{
+        BatchColour, CallbackState, DevicePicture, DisplayTables, FrameContext, opaque_rgba,
+    };
+    use super::*;
+    use std::ffi::c_void;
+
+    pub(super) struct Batch {
+        rgb8_on_device: bool,
+        // the plugin's callbacks read this until the batch ends
+        _state: Arc<CallbackState>,
+    }
+
+    impl Batch {
+        pub fn begin(
+            state: &Arc<CallbackState>,
+            codestream: &[u8],
+            colour: BatchColour,
+        ) -> Result<Option<Self>, String> {
+            let display_transform = match colour {
+                BatchColour::Tables(tables) => Some(device_display_transform(tables)),
+                BatchColour::Codestream | BatchColour::BuiltInSrgb => None,
+            };
+            let mut rgb8_on_device = false;
+            let info = grokj2k_sys::grk_plugin_batch_decompress_memory_info {
+                codestream: codestream.as_ptr(),
+                codestream_length: codestream.len(),
+                pull: Some(pull_frame),
+                callback: Some(frame_callback),
+                user: Arc::as_ptr(state) as *mut c_void,
+                srgb8_output: matches!(colour, BatchColour::BuiltInSrgb),
+                display_transform: display_transform
+                    .as_ref()
+                    .map_or(std::ptr::null(), |transform| transform as *const _),
+                rgb8_on_device: &mut rgb8_on_device,
+            };
+            match unsafe { grokj2k_sys::grk_plugin_batch_decompress_memory_begin(info) } {
+                0 => Ok(Some(Batch {
+                    rgb8_on_device,
+                    _state: state.clone(),
+                })),
+                1 => Ok(None),
+                code => Err(format!(
+                    "grk_plugin_batch_decompress_memory_begin returned {code}"
+                )),
+            }
+        }
+
+        pub fn rgb8_on_device(&self) -> bool {
+            self.rgb8_on_device
+        }
+
+        pub fn end(self) -> Result<(), String> {
+            if unsafe { grokj2k_sys::grk_plugin_batch_decompress_memory_end() } {
+                Ok(())
+            } else {
+                Err("the device stopped returning frames".to_string())
+            }
         }
     }
 
     // zeroed so fields newer grok headers add stay null
     fn device_display_transform(
-        transfer: &[f32],
-        matrix: Option<&[f32; 9]>,
-        output_thresholds: Option<&[f32]>,
+        tables: DisplayTables,
     ) -> grokj2k_sys::grk_plugin_display_transform {
         let mut device_transform: grokj2k_sys::grk_plugin_display_transform =
             unsafe { std::mem::zeroed() };
-        device_transform.transfer = transfer.as_ptr();
-        device_transform.matrix = matrix.map_or(std::ptr::null(), |matrix| matrix.as_ptr());
-        #[cfg(grok_display_output_thresholds)]
+        device_transform.transfer = tables.transfer.as_ptr();
+        device_transform.matrix = tables
+            .matrix
+            .map_or(std::ptr::null(), |matrix| matrix.as_ptr());
+        #[cfg(device_output_thresholds)]
         {
-            device_transform.output_thresholds =
-                output_thresholds.map_or(std::ptr::null(), |thresholds| thresholds.as_ptr());
+            device_transform.output_thresholds = tables
+                .output_thresholds
+                .map_or(std::ptr::null(), |thresholds| thresholds.as_ptr());
         }
-        #[cfg(not(grok_display_output_thresholds))]
-        let _ = output_thresholds;
+        #[cfg(not(device_output_thresholds))]
+        let _ = tables.output_thresholds;
         device_transform
     }
 
-    // runs on the plugin's worker threads, several at once, blocking while the queue is empty
     unsafe extern "C" fn pull_frame(
         user: *mut c_void,
         codestream: *mut *const u8,
@@ -1115,38 +1399,10 @@ mod device {
         frame_user: *mut *mut c_void,
     ) -> bool {
         let state = unsafe { &*(user as *const CallbackState) };
-        let job = loop {
-            let Some(job) = state.queue.pop_while_open(&state.pull_open) else {
-                return false;
-            };
-            // the batch holds one render's transform
-            let batch_render = *state.batch_render.lock().unwrap();
-            if batch_render.is_some_and(|render| render != job.render) {
-                state.cpu_queue.push(job);
-                continue;
-            }
-            let same_colour =
-                device_colour(&job).same_as(&state.batch_device_colour.lock().unwrap());
-            if !same_colour {
-                // the backend ends this batch and begins one for the new display transform
-                state.pull_open.store(false, Ordering::Release);
-                state.queue.push_front(job);
-                return false;
-            }
-            break job;
+        let Some(context) = state.next_frame() else {
+            return false;
         };
-        let context = Box::new(FrameContext {
-            generation: job.generation,
-            frame_index: job.frame_index,
-            reduce: job.reduce,
-            render: job.render,
-            mxf: job.mxf,
-            codestream: job.codestream,
-            display: job.display,
-            stereo: job.stereo,
-            deep_colour: job.deep_colour,
-        });
-        state.in_flight.fetch_add(1, Ordering::AcqRel);
+        let context = Box::new(context);
         unsafe {
             *codestream = context.codestream.as_ptr();
             *length = context.codestream.len();
@@ -1155,7 +1411,6 @@ mod device {
         true
     }
 
-    // runs on the plugin's threads, concurrently with itself
     unsafe extern "C" fn frame_callback(
         user: *mut c_void,
         frame: *mut c_void,
@@ -1163,49 +1418,21 @@ mod device {
     ) {
         let state = unsafe { &*(user as *const CallbackState) };
         let context = unsafe { Box::from_raw(frame as *mut FrameContext) };
-        if image.is_null() {
-            // the device refused this one frame, the cpu pool takes it
-            state.cpu_queue.push(context.into_job());
-        } else {
-            // colour runs here, on the plugin's thread: a queued copy of the planes is
-            // 84 MB a 4K frame and the pipeline runs ahead of the colour workers
-            let image = unsafe { &*image };
-            let rendered = if state.rgb8_on_device.load(Ordering::Acquire) {
-                read_device_rgba8(image)
+        let picture = unsafe { image.as_ref() }.map(|image| {
+            if packs_rgb8(image) {
+                read_device_rgba8(image).map(DevicePicture::Coloured)
             } else {
-                read_device_image(image).and_then(|decoded| {
-                    render_decoded(
-                        &decoded,
-                        context.render,
-                        &context.mxf,
-                        &context.display,
-                        context.deep_colour,
-                    )
-                })
-            };
-            if rendered.is_ok() {
-                crate::grok_encoder::count_batch_accelerated_frame();
+                read_device_image(image).map(DevicePicture::Planes)
             }
-            // the plugin holds its last frames back while no pull has more for it
-            let more_work = !state.queue.is_empty();
-            state.capacity.lock().unwrap().record_device_return(
-                context.generation,
-                Instant::now(),
-                jobs_per_frame(context.stereo.as_ref()),
-                more_work,
-            );
-            if let Some(cached) = cached_frame(context.stereo.as_ref(), rendered) {
-                state.cache.lock().unwrap().store(
-                    context.generation,
-                    context.frame_index,
-                    context.reduce,
-                    cached,
-                );
-                let _ = state.finished.send(Command::DecodeFinished);
-            }
-        }
-        state.in_flight.fetch_sub(1, Ordering::AcqRel);
-        state.returned.fetch_add(1, Ordering::AcqRel);
+        });
+        state.finish_frame(*context, picture);
+    }
+
+    fn packs_rgb8(image: &grokj2k_sys::grk_image) -> bool {
+        // a frame of packed 8 bit RGB has its whole buffer in the first component
+        image.numcomps as usize == RGB_COMPONENT_COUNT
+            && !image.comps.is_null()
+            && unsafe { (*image.comps.add(1)).data.is_null() }
     }
 
     // the device's interleaved 8 bit RGB frame: comps[0] carries the whole buffer
@@ -1229,21 +1456,9 @@ mod device {
         } else {
             first.stride as usize
         };
-        let mut data = Vec::with_capacity(width * height * RGBA_SAMPLES_PER_PIXEL);
-        for row_index in 0..height {
-            let start = unsafe { (first.data as *const u8).add(row_index * stride) };
-            let row = unsafe { std::slice::from_raw_parts(start, row_bytes) };
-            for colour in row.as_chunks::<RGB_COMPONENT_COUNT>().0 {
-                data.extend_from_slice(colour);
-                data.push(OPAQUE_ALPHA);
-            }
-        }
-        Ok(RgbaFrame {
-            width: first.w,
-            height: first.h,
-            samples: RgbaSamples::Eight(data),
-            eyes: EyeArrangement::Single,
-        })
+        let bytes = stride * height.saturating_sub(1) + row_bytes;
+        let data = unsafe { std::slice::from_raw_parts(first.data as *const u8, bytes) };
+        Ok(opaque_rgba(data, first.w, first.h, stride))
     }
 
     // the planes are the plugin's until the callback returns, so they are copied here
@@ -1288,7 +1503,10 @@ mod device {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stereo::EyeArrangement;
+    use super::super::{RGBA_SAMPLES_PER_PIXEL, RgbaSamples};
     use super::*;
+    use std::time::Duration;
 
     const FULL: u8 = 0;
     const QUARTER: u8 = 2;
@@ -1433,12 +1651,12 @@ mod tests {
         assert_eq!(cache.len(), 3);
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn cinema_2k_codestream() -> Vec<u8> {
         cinema_2k_codestream_of_frame(0)
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn cinema_2k_codestream_of_frame(frame_index: u32) -> Vec<u8> {
         const WIDTH: u32 = 2048;
         const HEIGHT: u32 = 1080;
@@ -1485,7 +1703,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     fn imf_2k_codestream_of_frame(frame_index: u32) -> Vec<u8> {
         const WIDTH: u32 = 1920;
         const HEIGHT: u32 = 1080;
@@ -1509,7 +1727,7 @@ mod tests {
     }
 
     // noise, so the device's inverse wavelet and the cpu's disagree somewhere
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     fn fixture_codestream(
         width: u32,
         height: u32,
@@ -1562,7 +1780,7 @@ mod tests {
         std::fs::read(directory.path().join("frame_00000000.j2c")).expect("fixture codestream")
     }
 
-    #[cfg(feature = "icc")]
+    #[cfg(all(feature = "jpeg2000", feature = "icc"))]
     fn display_p3(directory: &std::path::Path) -> Arc<Display> {
         let path = crate::colour::icc::tests::written(
             &crate::colour::icc::tests::display_p3_profile(),
@@ -1572,7 +1790,7 @@ mod tests {
         Arc::new(Display::from_profile(Some(&path), Default::default()).unwrap())
     }
 
-    #[cfg(feature = "icc")]
+    #[cfg(all(feature = "jpeg2000", feature = "icc"))]
     #[test]
     fn a_profile_colours_dcp_frames_on_the_device_only_where_grok_takes_output_thresholds() {
         use device::{DeviceColour, device_colour};
@@ -1600,9 +1818,9 @@ mod tests {
             DeviceColour::Cpu
         ));
         let profiled = device_colour(&job(DisplayRender::DcpXyz, profile));
-        #[cfg(grok_display_output_thresholds)]
+        #[cfg(device_output_thresholds)]
         assert!(matches!(profiled, DeviceColour::Profile(_)));
-        #[cfg(not(grok_display_output_thresholds))]
+        #[cfg(not(device_output_thresholds))]
         assert!(
             matches!(profiled, DeviceColour::Cpu),
             "grok without output thresholds hands the frame back for the cpu to colour"
@@ -1610,7 +1828,7 @@ mod tests {
     }
 
     // flat patches, so the device's and the cpu's inverse wavelets agree inside each one
-    #[cfg(all(feature = "grok-gpu", feature = "icc"))]
+    #[cfg(all(any(feature = "grok-gpu", feature = "excalibur-gpu"), feature = "icc"))]
     fn patches_codestream() -> (Vec<u8>, Vec<(u32, u32)>) {
         const WIDTH: u32 = 2048;
         const HEIGHT: u32 = 1080;
@@ -1677,7 +1895,7 @@ mod tests {
         (codestream, interiors)
     }
 
-    #[cfg(all(feature = "grok-gpu", feature = "icc"))]
+    #[cfg(all(any(feature = "grok-gpu", feature = "excalibur-gpu"), feature = "icc"))]
     #[test]
     fn a_profile_colours_a_dcp_batch_on_the_device_as_the_cpu_does() {
         const FRAMES: usize = 4;
@@ -1725,6 +1943,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "jpeg2000")]
     #[test]
     fn a_device_that_returns_nothing_while_frames_wait_counts_as_stopped() {
         use device::{PipelineWait, pipeline_wait};
@@ -1749,7 +1968,7 @@ mod tests {
         assert_eq!(route(0, false), Route::Cpu, "the plugin is off");
     }
 
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     fn eight_bit_samples(frame: &RgbaFrame) -> &[u8] {
         let RgbaSamples::Eight(samples) = &frame.samples else {
             panic!("the frame is not 8 bit");
@@ -1758,7 +1977,7 @@ mod tests {
     }
 
     // every frame of a run through a pool, in frame order
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     fn decode_run_through_a_pool(
         codestreams: &[Vec<u8>],
         render: DisplayRender,
@@ -1793,11 +2012,11 @@ mod tests {
     }
 
     // one device, one playback lease: two device tests at once would put one on the cpu
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     static DEVICE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // one 12 bit code of wavelet rounding on the device becomes several codes of 255 near black
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     fn the_device_pool_shows_what_the_cpu_pool_shows(
         codestreams: &[Vec<u8>],
         render: DisplayRender,
@@ -1831,7 +2050,7 @@ mod tests {
                 eight_bit_samples(device)[RGB_COMPONENT_COUNT..]
                     .iter()
                     .step_by(RGBA_SAMPLES_PER_PIXEL)
-                    .all(|alpha| *alpha == OPAQUE_ALPHA),
+                    .all(|alpha| *alpha == super::super::OPAQUE_ALPHA),
                 "frame {index}: the device left a frame with a transparent pixel"
             );
             let mut histogram = [0usize; 256];
@@ -1879,7 +2098,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     #[test]
     fn a_dcp_batch_renders_on_the_device_as_the_cpu_pool_does() {
         let _device = DEVICE_TESTS.lock().unwrap();
@@ -1894,7 +2113,7 @@ mod tests {
     }
 
     // one 12 bit code through the Rec.2020 red row's 1.66 gain is 13 codes out of black
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     #[test]
     fn an_imf_batch_renders_on_the_device_as_the_cpu_pool_does() {
         let _device = DEVICE_TESTS.lock().unwrap();
@@ -1916,7 +2135,7 @@ mod tests {
     }
 
     // POSTKIT_BENCH_SOURCE names a DCP directory, a picture MXF or a codestream directory
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     #[ignore = "a measurement, not a check"]
     fn one_frame_of_the_bench_source_costs_on_the_host_and_the_device() {
@@ -1981,7 +2200,7 @@ mod tests {
             std::hint::black_box(frame);
         });
 
-        #[cfg(feature = "grok-gpu")]
+        #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
         match crate::grok_encoder::use_gpu_from_environment() {
             Ok(()) => {
                 let before = crate::grok_encoder::accelerated_frames();
@@ -1998,7 +2217,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     #[ignore = "a measurement, not a check"]
     fn one_frame_of_2k_cinema_decodes_and_composes_in() {
@@ -2051,7 +2270,7 @@ mod tests {
     }
 
     // after a kernel fault every cuda call fails, so a frame sent back to the cpu crashed the app
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     #[test]
     fn a_cpu_pool_frame_stays_off_the_device_with_the_gpu_on() {
         let _device = DEVICE_TESTS.lock().unwrap();
@@ -2078,7 +2297,7 @@ mod tests {
 
     // the app drops the pool on exit while frames are in flight, and the plugin's tail
     // has to drain then instead of holding the process's cuda teardown
-    #[cfg(feature = "grok-gpu")]
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
     #[test]
     fn dropping_the_pool_ends_a_running_device_batch_promptly() {
         let _device = DEVICE_TESTS.lock().unwrap();
@@ -2116,7 +2335,7 @@ mod tests {
         assert!(took < DROP_BUDGET, "dropping the pool took {took:?}");
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     #[test]
     #[ignore = "a measurement, not a check"]
     fn the_pool_sustains_frames_a_second_at_full_resolution() {
@@ -2190,7 +2409,7 @@ mod tests {
                 if most_frames_after.is_none() && cached >= most_frames {
                     most_frames_after = Some(start.elapsed().as_secs_f64());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(2));
             }
             let elapsed = start.elapsed().as_secs_f64();
             let first = first_frame_after.unwrap_or(elapsed);
@@ -2214,7 +2433,7 @@ mod tests {
         #[cfg(feature = "icc")]
         sustain("cpu pool, Display P3 profile", &display_p3, None);
 
-        #[cfg(feature = "grok-gpu")]
+        #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
         match crate::grok_encoder::use_gpu_from_environment() {
             Ok(()) => {
                 let before = crate::grok_encoder::accelerated_frames();

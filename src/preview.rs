@@ -143,7 +143,7 @@ enum FrameRoute {
 /// takes the grok path, and an encrypted codestream that is not DCI cinema is
 /// refused outright because neither decoder can render it correctly.
 fn frame_route(input: &Path, frame: u32, key: Option<[u8; 16]>) -> FrameRoute {
-    if !cfg!(feature = "grok-ffi") || !is_jpeg2000_mxf(input) {
+    if !cfg!(feature = "jpeg2000") || !is_jpeg2000_mxf(input) {
         if key.is_some() {
             return FrameRoute::Refused(format!(
                 "a content key decrypts JPEG 2000 MXF essence, and {} is not that",
@@ -855,7 +855,7 @@ impl Display {
         }
     }
 
-    #[cfg(feature = "grok-ffi")]
+    #[cfg(feature = "jpeg2000")]
     pub(crate) fn apply16(&self, raw: &[u8], out: &mut Vec<u16>) {
         match self {
             Display::Srgb(t) => t.frame_xyz12le_to_srgb16(raw, out),

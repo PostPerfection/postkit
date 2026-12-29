@@ -30,6 +30,9 @@ pub fn installed_components(
     #[cfg(all(feature = "grok-ffi", grok_plugin_build_info))]
     versions.push(ComponentVersion::new("Grok plugin", plugin_build_info()));
 
+    #[cfg(feature = "excalibur")]
+    versions.push(ComponentVersion::new("Excalibur", excalibur::VERSION));
+
     versions.push(ComponentVersion::new("FFmpeg", ffmpeg_version()));
     versions
 }

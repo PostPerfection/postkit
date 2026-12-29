@@ -1,3 +1,6 @@
+#[cfg(all(feature = "grok-ffi", feature = "excalibur"))]
+compile_error!("grok-ffi and excalibur are two JPEG 2000 codecs, enable one of them");
+
 pub mod accessibility;
 pub mod assetmap;
 #[cfg(test)]
@@ -40,7 +43,7 @@ pub mod fs;
 pub mod grok;
 pub mod grok_decoder;
 pub mod grok_encoder;
-#[cfg(feature = "grok-ffi")]
+#[cfg(feature = "jpeg2000")]
 pub mod grok_player;
 pub mod hash;
 pub mod hints;

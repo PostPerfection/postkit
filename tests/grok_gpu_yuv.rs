@@ -13,7 +13,7 @@
 //! The packed RGB side of an 8-bit YUV source converts through 16-bit planar
 //! RGB, which is what puts the two 8-bit cases over the floor.
 
-#![cfg(feature = "grok-gpu")]
+#![cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
 
 use postkit::encode::{StreamEncodeOptions, stream_encode_inprocess};
 use postkit::grok_decoder::DecodedFrame;

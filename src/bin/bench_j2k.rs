@@ -5,6 +5,7 @@
 //!     taskset -c 0,2,4,6,8,10,12,14 \
 //!     cargo run --release --features grok-ffi --bin bench_j2k -- both
 //! run (single thread): same but taskset -c 0 and FRAMES_4K=24
+//! run (gpu): GPU=1 with GRK_PLUGIN_PATH set. frames are rgb48le, transformed to X'Y'Z'
 //!
 //! thread budget is set purely by taskset: the pipeline sizes its worker count
 //! from available_parallelism(), which honours cpu affinity. grok's ratio is set
@@ -17,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use postkit::grok_encoder::{
-    self, CompressParams, EncodeProgress, ProgressionOrder, RawFrame, encode_pipeline,
+    self, CompressParams, EncodeProgress, ProgressionOrder, RawFrame, SampleOrder, encode_pipeline,
 };
 use postkit::j2k::parse_j2k_header;
 
@@ -71,17 +72,32 @@ fn base_params(res: &Res) -> CompressParams {
     }
 }
 
-/// decode K unique rgb48be frames from ffmpeg testsrc2 into packed byte buffers.
-fn gen_frames(w: u32, h: u32, k: usize) -> Vec<Vec<u8>> {
-    let size = format!("{w}x{h}");
+enum SourceFrames {
+    Planar(Vec<[Vec<i32>; 3]>),
+    PackedLittleEndian(Vec<Vec<u8>>),
+}
+
+/// decode K unique 16-bit frames from SOURCE, or ffmpeg testsrc2, into packed byte buffers.
+fn gen_frames(w: u32, h: u32, k: usize, pixel_format: &str) -> Vec<Vec<u8>> {
+    let source = match std::env::var("SOURCE") {
+        Ok(path) => vec!["-i".into(), path],
+        Err(_) => vec![
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("testsrc2=size={w}x{h}:rate=24"),
+        ],
+    };
     let mut child = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(format!("testsrc2=size={size}:rate=24"))
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(source)
+        .arg("-vf")
+        .arg(format!("scale={w}:{h}"))
         .args([
             "-frames:v",
             &k.to_string(),
             "-pix_fmt",
-            "rgb48be",
+            pixel_format,
             "-f",
             "rawvideo",
             "pipe:1",
@@ -139,14 +155,17 @@ fn avg_output_size(dir: &Path) -> f64 {
 fn run(
     dir: &Path,
     params: &CompressParams,
-    planar: &[[Vec<i32>; 3]],
+    frames: &SourceFrames,
     w: u32,
     h: u32,
     n: u64,
 ) -> RunStat {
     clear_dir(dir);
     let cancel = Arc::new(AtomicBool::new(false));
-    let k = planar.len() as u64;
+    let k = match frames {
+        SourceFrames::Planar(frames) => frames.len(),
+        SourceFrames::PackedLittleEndian(frames) => frames.len(),
+    } as u64;
     let mut i: u64 = 0;
     let mut producer = |_: &grok_encoder::FrameBufferPool| {
         if i >= n {
@@ -154,17 +173,28 @@ fn run(
         }
         let idx = i;
         i += 1;
-        Some(RawFrame::Planar {
-            components: planar[(idx % k) as usize].clone(),
-            width: w,
-            height: h,
-            precision: 12,
-            index: idx,
+        let source = (idx % k) as usize;
+        Some(match frames {
+            SourceFrames::Planar(frames) => RawFrame::Planar {
+                components: frames[source].clone(),
+                width: w,
+                height: h,
+                precision: 12,
+                index: idx,
+            },
+            SourceFrames::PackedLittleEndian(frames) => RawFrame::Packed {
+                data: frames[source].clone(),
+                order: SampleOrder::Little,
+                width: w,
+                height: h,
+                precision: 16,
+                index: idx,
+            },
         })
     };
     let start = Instant::now();
     let phase_clocks = Arc::new(grok_encoder::PhaseClocks::default());
-    encode_pipeline(
+    let result = encode_pipeline(
         dir,
         params,
         n,
@@ -174,6 +204,7 @@ fn run(
         |_p: EncodeProgress| {},
     );
     let elapsed = start.elapsed().as_secs_f64();
+    assert!(result.success, "{}", result.error);
     stat(dir, n, elapsed)
 }
 
@@ -252,9 +283,13 @@ fn main() {
         .collect();
 
     grok_encoder::initialize(cores as u32);
+    let on_gpu = env_u64("GPU", 0) == 1;
+    if on_gpu {
+        grok_encoder::use_gpu_from_environment().expect("the GPU plugin loads");
+    }
     println!("cores (affinity-visible) = {cores}, repeats = {repeats}, unique frames = {unique}");
     println!(
-        "content = ffmpeg testsrc2; 12-bit planar frames; grok ratio set to DCI-like bytes/frame\n"
+        "content = SOURCE or ffmpeg testsrc2; 12-bit planar frames; ratio set to DCI-like bytes/frame\n"
     );
 
     let out = PathBuf::from("/dev/shm/bench_j2k_out");
@@ -265,33 +300,36 @@ fn main() {
             "=== {} ({}x{}), {} frames/run ===",
             res.name, res.w, res.h, res.frames
         );
-        let packed = gen_frames(res.w, res.h, unique);
-        let planar: Vec<[Vec<i32>; 3]> =
-            packed.iter().map(|p| packed_to_planar12(p, npix)).collect();
-        drop(packed);
+        let frames = if on_gpu {
+            SourceFrames::PackedLittleEndian(gen_frames(res.w, res.h, unique, "rgb48le"))
+        } else {
+            let packed = gen_frames(res.w, res.h, unique, "rgb48be");
+            SourceFrames::Planar(packed.iter().map(|p| packed_to_planar12(p, npix)).collect())
+        };
 
         // grok rate control targets raw_bytes/ratio, so solve ratio for the DCI
         // target bytes/frame directly.
         let mut params = base_params(res);
+        params.xyz_source_gamma = on_gpu.then_some(postkit::colour::REC709_GAMMA);
         let raw12 = npix as f64 * 3.0 * 1.5; // 12-bit rgb bytes/frame
         let ratio = (raw12 / TARGET_BYTES_PER_FRAME).clamp(2.0, 200.0);
         params.compression_ratio = ratio;
         let cal_n = 8u64.min(res.frames);
         println!(
-            "  target {:.0} B/frame, raw12 {:.0} B -> grok ratio {:.1}",
+            "  target {:.0} B/frame, raw12 {:.0} B -> ratio {:.1}",
             TARGET_BYTES_PER_FRAME, raw12, ratio
         );
 
         // warmup (not timed)
-        run(&out, &params, &planar, res.w, res.h, cal_n);
+        run(&out, &params, &frames, res.w, res.h, cal_n);
 
         let mut g_fps = Vec::new();
         let mut g_last = None;
         for r in 0..repeats {
-            let g = run(&out, &params, &planar, res.w, res.h, res.frames);
-            sanity(&out, &format!("grok r{r}"));
+            let g = run(&out, &params, &frames, res.w, res.h, res.frames);
+            sanity(&out, &format!("r{r}"));
             println!(
-                "  r{r}: grok {:.2} fps {:.1} MB/s {:.0} B",
+                "  r{r}: {:.2} fps {:.1} MB/s {:.0} B",
                 g.fps, g.out_mbps, g.avg_size
             );
             g_fps.push(g.fps);
@@ -300,7 +338,7 @@ fn main() {
         let g = g_last.unwrap();
         let gm = g_fps.iter().sum::<f64>() / g_fps.len() as f64;
         println!(
-            "  SUMMARY {} @ {} cores: grok {:.2} fps ({:.0}% spread) {:.1} MB/s {:.0} B\n",
+            "  SUMMARY {} @ {} cores: {:.2} fps ({:.0}% spread) {:.1} MB/s {:.0} B\n",
             res.name,
             cores,
             gm,
@@ -310,5 +348,11 @@ fn main() {
         );
     }
 
+    if on_gpu {
+        println!(
+            "{} frames on the device",
+            grok_encoder::accelerated_frames()
+        );
+    }
     let _ = std::fs::remove_dir_all(&out);
 }

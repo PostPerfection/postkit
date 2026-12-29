@@ -1,4 +1,4 @@
-#![cfg(feature = "grok-gpu")]
+#![cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

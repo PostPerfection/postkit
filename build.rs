@@ -10,12 +10,15 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(grok_plugin_build_info)");
     println!("cargo::rustc-check-cfg=cfg(grok_plugin_num_threads)");
-    println!("cargo::rustc-check-cfg=cfg(grok_display_output_thresholds)");
+    println!("cargo::rustc-check-cfg=cfg(device_output_thresholds)");
     if std::env::var_os("CARGO_FEATURE_GROK_FFI").is_some() {
         let header_text = read_grok_header();
         detect_grok_plugin_build_info(&header_text);
         detect_grok_plugin_num_threads(&header_text);
-        detect_grok_display_output_thresholds(&header_text);
+        detect_device_output_thresholds(&header_text);
+    }
+    if std::env::var_os("CARGO_FEATURE_EXCALIBUR").is_some() {
+        println!("cargo::rustc-cfg=device_output_thresholds");
     }
     #[cfg(feature = "ffmpeg")]
     postkit_ffmpeg_link_search::emit_ffmpeg_link_search();
@@ -55,13 +58,13 @@ fn detect_grok_plugin_num_threads(header_text: &str) {
 }
 
 // a monitor profile's output curves reach the device only through this field
-fn detect_grok_display_output_thresholds(header_text: &str) {
+fn detect_device_output_thresholds(header_text: &str) {
     let display_transform = header_text
         .split_once(GROK_DISPLAY_TRANSFORM_START)
         .and_then(|(_, rest)| rest.split_once(GROK_DISPLAY_TRANSFORM_END))
         .map(|(display_transform, _)| display_transform);
     if display_transform.is_some_and(|fields| fields.contains(GROK_DISPLAY_OUTPUT_THRESHOLDS_FIELD))
     {
-        println!("cargo::rustc-cfg=grok_display_output_thresholds");
+        println!("cargo::rustc-cfg=device_output_thresholds");
     }
 }
