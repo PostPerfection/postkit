@@ -155,6 +155,15 @@ jobs:
       - name: Clippy (grok-ffi)
         run: cargo clippy --all-targets --features "${{ matrix.grok-features }}" -- -D warnings
 
+      - name: Build (excalibur)
+        run: cargo build --features "async excalibur icc"
+
+      - name: Test (excalibur)
+        run: cargo test --no-fail-fast --features "async excalibur icc"
+
+      - name: Clippy (excalibur)
+        run: cargo clippy --all-targets --features "async excalibur icc" -- -D warnings
+
       - name: Format check
         run: cargo fmt -- --check
 

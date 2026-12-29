@@ -9,6 +9,7 @@ allow = [
     "AGPL-3.0-only",  # grokj2k-sys
     "MIT",
     "Apache-2.0",
+    "BSD-2-Clause",  # excalibur
     "BSD-3-Clause",
     "ISC",
     "Zlib",
@@ -31,4 +32,5 @@ unknown-git = "deny"
 allow-git = [
     "https://github.com/PostPerfection/asdcplib-rs",
     "https://github.com/GrokImageCompression/grok",
+    "https://github.com/GeoLang/excalibur",
 ]

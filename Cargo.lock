@@ -1101,6 +1101,7 @@ dependencies = [
 [[package]]
 name = "excalibur"
 version = "0.1.5"
+source = "git+https://github.com/GeoLang/excalibur.git?rev=ca0dc61283994dfec4471f882efb0fd86c74008a#ca0dc61283994dfec4471f882efb0fd86c74008a"
 dependencies = [
  "libc",
  "libloading 0.9.1",

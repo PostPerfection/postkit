@@ -34,7 +34,7 @@ const TARGET_HEIGHT: u32 = 1080;
 // 230 Mbit/s at 24 fps, the shipped default, in bytes per frame
 const TARGET_BYTES: u64 = 1_197_917;
 
-// excalibur decodes on the CPU
+// excalibur decodes a single frame on the CPU
 const DEVICE_CALLS_PER_ROUND_TRIP: u64 = if cfg!(feature = "excalibur-gpu") {
     1
 } else {
@@ -209,6 +209,102 @@ fn a_device_encode_holds_the_byte_target() {
     }
 }
 
+#[cfg(feature = "excalibur-gpu")]
+mod batch_decode {
+    use super::*;
+    use postkit::device_decode::{DecodeBatch, FrameQueue, Xyz12lePicture};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Sender, channel};
+
+    struct Codestream {
+        index: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl AsRef<[u8]> for Codestream {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    struct Queue {
+        waiting: Mutex<Vec<Codestream>>,
+        drained: Mutex<Sender<()>>,
+        pictures: Mutex<Sender<(usize, Option<Xyz12lePicture>)>>,
+    }
+
+    impl FrameQueue for Queue {
+        type Frame = Codestream;
+
+        fn next(&self) -> Option<Codestream> {
+            let next = self.waiting.lock().unwrap().pop();
+            if next.is_none() {
+                let _ = self.drained.lock().unwrap().send(());
+            }
+            next
+        }
+
+        fn finished(&self, frame: Codestream, picture: Option<Xyz12lePicture>) {
+            let pictures = self.pictures.lock().unwrap();
+            pictures.send((frame.index, picture)).unwrap();
+        }
+    }
+
+    pub fn returns_the_source_samples_and_hands_back_a_broken_frame() {
+        let dir = encode_reversible_run(FRAME_COUNT);
+        let mut codestreams: Vec<Codestream> = (0..FRAME_COUNT as usize)
+            .map(|index| Codestream {
+                index,
+                bytes: std::fs::read(dir.path().join(format!("frame_{index:08}.j2c"))).unwrap(),
+            })
+            .collect();
+        let shape = codestreams[0].bytes.clone();
+        let broken = codestreams.len();
+        codestreams.push(Codestream {
+            index: broken,
+            bytes: b"not a codestream".to_vec(),
+        });
+
+        let (drained_sender, drained) = channel();
+        let (picture_sender, pictures) = channel();
+        let before = accelerated_frames();
+        let batch = DecodeBatch::begin(
+            &shape,
+            Queue {
+                waiting: Mutex::new(codestreams),
+                drained: Mutex::new(drained_sender),
+                pictures: Mutex::new(picture_sender),
+            },
+        )
+        .unwrap()
+        .expect("the device decodes this shape");
+        drained.recv().unwrap();
+        batch.end().unwrap();
+        assert_eq!(accelerated_frames(), before + FRAME_COUNT);
+
+        let mut returned: Vec<_> = pictures.iter().collect();
+        returned.sort_by_key(|(index, _)| *index);
+        assert_eq!(returned.len(), broken + 1);
+        let (_, refused) = returned.pop().unwrap();
+        assert!(refused.is_none(), "a broken frame has to be handed back");
+        for (index, picture) in returned {
+            let picture = picture.unwrap_or_else(|| panic!("frame {index} was handed back"));
+            assert_eq!((picture.width, picture.height), (WIDTH, HEIGHT));
+            let source = grok_decoder::DecodedFrame {
+                width: WIDTH,
+                height: HEIGHT,
+                precision: PRECISION,
+                components: pattern(index as u64).to_vec(),
+                chroma_subsampled: false,
+            };
+            assert!(
+                picture.samples == source.to_xyz12le().unwrap(),
+                "frame {index} differs from its source"
+            );
+        }
+    }
+}
+
 /// One test, because the plugin is a switch for the whole process and two
 /// tests would race over it.
 #[test]
@@ -228,6 +324,8 @@ fn the_device_takes_every_call_after_use_gpu_and_none_after_use_cpu() {
     );
 
     a_device_encode_holds_the_byte_target();
+    #[cfg(feature = "excalibur-gpu")]
+    batch_decode::returns_the_source_samples_and_hands_back_a_broken_frame();
 
     use_cpu();
     assert!(!gpu_active(), "use_cpu left the accelerator recorded as on");

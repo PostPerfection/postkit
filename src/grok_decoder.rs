@@ -80,20 +80,30 @@ impl DecodedFrame {
             }
         }
 
-        let mut packed = Vec::with_capacity(samples * DCI_COMPONENT_COUNT * 2);
-        let (x, y, z) = (
-            &self.components[0],
-            &self.components[1],
-            &self.components[2],
-        );
-        for sample in 0..samples {
-            for component in [x, y, z] {
-                let value = to_twelve_bits(component[sample], self.precision);
+        let planes = [0, 1, 2].map(|index| self.components[index].as_slice());
+        let width = self.width as usize;
+        Ok(pack_xyz12le(planes, width, width, self.precision))
+    }
+}
+
+pub(crate) fn pack_xyz12le(
+    planes: [&[i32]; DCI_COMPONENT_COUNT],
+    width: usize,
+    stride: usize,
+    precision: u8,
+) -> Vec<u8> {
+    let [x, y, z] = planes;
+    let rows = x.len().div_ceil(stride);
+    let mut packed = Vec::with_capacity(rows * width * DCI_COMPONENT_COUNT * 2);
+    for ((x, y), z) in x.chunks(stride).zip(y.chunks(stride)).zip(z.chunks(stride)) {
+        for ((&x, &y), &z) in x[..width].iter().zip(&y[..width]).zip(&z[..width]) {
+            for sample in [x, y, z] {
+                let value = to_twelve_bits(sample, precision);
                 packed.extend_from_slice(&(value << XYZ12LE_SAMPLE_SHIFT).to_le_bytes());
             }
         }
-        Ok(packed)
     }
+    packed
 }
 
 /// One sample at `precision` bits, as a 12-bit value clamped into range.

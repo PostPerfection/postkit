@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- **excalibur as the JPEG 2000 codec**: the `excalibur` feature encodes and decodes with excalibur in place of `grok-ffi`, and only one of the two can be on. The pipeline's encodes and the player's full resolution decodes run on its GPU plugin, `libgpup.so`. `jpeg2000` is the feature both codecs turn on.
+- **`device_decode::DecodeBatch`**: decodes a run of codestreams in one GPU batch into `xyz12le` pictures. A frame the device does not decode is handed back, and `begin` returns `None` while an encode has the device.
 - **Scope screen placement for the grok player**: `PresentationSettings.screen` is a `ScreenShape`. `ScreenShape::Scope` places the picture in a centred 2.39:1 band of the output, as a constant height scope screen shows it, and leaves the rest black. A flat picture is pillarboxed in the band and Fill crops to the band. `ScreenShape::Output`, the default, uses the whole output as before.
 - **`colour::XyzToRec709`**: 12-bit DCI X'Y'Z' codes to 16-bit Rec.709 with the 52.37/48 scale, the inverse of `DcdmTransform::to_xyz` for `Rec709` (gamma 2.2) or `Rec1886` (gamma 2.4), and `new` refuses any other space. `frame_xyz12le_to_rgb48le_inplace` converts an ffmpeg `xyz12le` frame in place. A colour encoded and converted back is within 0.001 in linear light at either gamma.
 

@@ -25,6 +25,8 @@ pub mod cpl_xml;
 pub mod crossfade;
 pub mod dashboard;
 pub mod dcdm;
+#[cfg(feature = "excalibur")]
+pub mod device_decode;
 pub mod device_lease;
 pub mod dolby_compliance;
 pub mod dolby_vision;
