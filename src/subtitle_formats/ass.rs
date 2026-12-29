@@ -553,7 +553,7 @@ fn apply_override(token: &str, state: &mut OverrideState, context: &OverrideCont
         && let Ok(size) = rest.parse::<f32>()
         && let Some(base) = context.default_style_font_size
     {
-        state.font_scale = (size != base).then(|| size / base);
+        state.font_scale = (size != base).then_some(size / base);
         return true;
     }
     if let Some(rest) = token.strip_prefix("pos(")

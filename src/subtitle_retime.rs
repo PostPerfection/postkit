@@ -51,7 +51,7 @@ pub fn subtitle_end_time_seconds(content: &str, fps: f64) -> Option<f64> {
     if root_is_dcp_subtitle(content) {
         let document = parse_dcp_subtitle(content, |name| Ok(PathBuf::from(name))).ok()?;
         let latest_end_ms = document.cues.iter().map(|cue| cue.end_ms).max()?;
-        return (latest_end_ms > 0).then(|| latest_end_ms as f64 / MILLISECONDS_PER_SECOND);
+        return (latest_end_ms > 0).then_some(latest_end_ms as f64 / MILLISECONDS_PER_SECOND);
     }
 
     let fps = if fps > 0.0 { fps } else { 24.0 };
