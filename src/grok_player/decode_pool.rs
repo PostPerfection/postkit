@@ -738,6 +738,7 @@ mod device {
                 pull_open: AtomicBool::new(false),
                 batch_render: Mutex::new(None),
                 batch_device_colour: Mutex::new(DeviceColour::Cpu),
+                batch_picture_size: Mutex::new(None),
                 in_flight: AtomicUsize::new(0),
                 returned: AtomicUsize::new(0),
             }),
@@ -765,6 +766,7 @@ mod device {
         batch_render: Mutex<Option<DisplayRender>>,
         // what the running batch asked the device to colour DCP frames with
         batch_device_colour: Mutex<DeviceColour>,
+        batch_picture_size: Mutex<Option<(u32, u32)>>,
         in_flight: AtomicUsize,
         returned: AtomicUsize,
     }
@@ -818,12 +820,6 @@ mod device {
         returned_at_last_poll: usize,
     }
 
-    enum Begin {
-        Running,
-        Declined,
-        DeviceBusy,
-    }
-
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CpuFallback {
         EncodeHoldsTheDevice,
@@ -874,7 +870,7 @@ mod device {
                 self.end_batch();
                 return;
             }
-            // a pull closed it for a frame the running batch cannot colour
+            // a pull closed it for a frame the running batch cannot colour or has no room for
             if !self.state.pull_open.load(Ordering::Acquire) {
                 self.end_batch();
                 return;
@@ -911,21 +907,7 @@ mod device {
                 self.queue_on_cpu(job, CpuFallback::DeviceDeclinedTheBatch);
                 return;
             }
-            if self.batch.is_none() {
-                match self.begin_batch(&job) {
-                    Begin::Running => {}
-                    Begin::Declined => {
-                        self.declined_generation = Some(job.generation);
-                        self.queue_on_cpu(job, CpuFallback::DeviceDeclinedTheBatch);
-                        return;
-                    }
-                    Begin::DeviceBusy => {
-                        self.queue_on_cpu(job, CpuFallback::EncodeHoldsTheDevice);
-                        return;
-                    }
-                }
-            }
-            self.state.queue.push_front(job);
+            self.begin_batch(job);
         }
 
         fn queue_on_cpu(&mut self, job: DecodeJob, fallback: CpuFallback) {
@@ -936,9 +918,10 @@ mod device {
             self.state.cpu_queue.push(job);
         }
 
-        fn begin_batch(&mut self, shape: &DecodeJob) -> Begin {
+        fn begin_batch(&mut self, shape: DecodeJob) {
             let Some(lease) = DEVICE_LEASE.try_acquire_for_playback() else {
-                return Begin::DeviceBusy;
+                self.queue_on_cpu(shape, CpuFallback::EncodeHoldsTheDevice);
+                return;
             };
             self.state.pull_open.store(true, Ordering::Release);
             // an App 2E batch hands the device the transform the host would run
@@ -950,7 +933,7 @@ mod device {
                 .as_ref()
                 .and_then(|transform| transform.matrix)
                 .map(row_major);
-            let device_colour = device_colour(shape);
+            let device_colour = device_colour(&shape);
             let app2e_tables = app2e.as_ref().map(|transform| DisplayTables {
                 transfer: &transform.transfer,
                 matrix: gamut_matrix.as_ref(),
@@ -977,7 +960,11 @@ mod device {
             // the plugin's workers pull inside begin, so the render is on record first
             *self.state.batch_render.lock().unwrap() = Some(shape.render);
             *self.state.batch_device_colour.lock().unwrap() = device_colour;
-            let begun = Batch::begin(&self.state, &shape.codestream, colour);
+            *self.state.batch_picture_size.lock().unwrap() = picture_size(&shape.codestream);
+            let codestream = shape.codestream.clone();
+            let generation = shape.generation;
+            self.state.queue.push_front(shape);
+            let begun = Batch::begin(&self.state, &codestream, colour);
             let batch = match begun {
                 Ok(Some(batch)) => batch,
                 declined => {
@@ -986,7 +973,8 @@ mod device {
                     if let Err(e) = declined {
                         tracing::warn!("the GPU plugin failed to start a decode batch: {e}");
                     }
-                    return Begin::Declined;
+                    self.declined_generation = Some(generation);
+                    return;
                 }
             };
             eprintln!(
@@ -1004,7 +992,6 @@ mod device {
             self.last_fallback = None;
             self.returned_at_last_poll = self.state.returned.load(Ordering::Acquire);
             self.idle_polls = 0;
-            Begin::Running
         }
 
         // every pulled frame has reached the frame callback when this returns; jobs
@@ -1061,6 +1048,10 @@ mod device {
                 deep_colour: self.deep_colour,
             }
         }
+    }
+
+    fn picture_size(codestream: &[u8]) -> Option<(u32, u32)> {
+        crate::j2k::parse_j2k_header(codestream).map(|header| (header.width, header.height))
     }
 
     // what colours a DCP frame on the device, every other frame keeps its own path
@@ -1123,8 +1114,10 @@ mod device {
                 }
                 let same_colour =
                     device_colour(&job).same_as(&self.batch_device_colour.lock().unwrap());
-                if !same_colour {
-                    // the backend ends this batch and begins one for the new display transform
+                let same_size =
+                    picture_size(&job.codestream) == *self.batch_picture_size.lock().unwrap();
+                if !same_colour || !same_size {
+                    // the backend ends this batch and begins one for the new display transform or size
                     self.pull_open.store(false, Ordering::Release);
                     self.queue.push_front(job);
                     return None;
@@ -2105,6 +2098,29 @@ mod tests {
         const FRAMES: u32 = 12;
         const EIGHT_BIT_TOLERANCE: usize = 8;
         let codestreams: Vec<Vec<u8>> = (0..FRAMES).map(cinema_2k_codestream_of_frame).collect();
+        the_device_pool_shows_what_the_cpu_pool_shows(
+            &codestreams,
+            DisplayRender::DcpXyz,
+            EIGHT_BIT_TOLERANCE,
+        );
+    }
+
+    #[cfg(any(feature = "grok-gpu", feature = "excalibur-gpu"))]
+    #[test]
+    fn frames_of_another_size_stay_on_the_device() {
+        let _device = DEVICE_TESTS.lock().unwrap();
+        const FRAMES_OF_EACH_SIZE: u32 = 4;
+        const CINEMA_2K_PROFILE: u16 = 0x0003;
+        const DCI_RESOLUTIONS: u8 = 6;
+        const EIGHT_BIT_TOLERANCE: usize = 8;
+        let codestreams: Vec<Vec<u8>> = [(1998, 1080), (2048, 858)]
+            .into_iter()
+            .flat_map(|(width, height)| {
+                (0..FRAMES_OF_EACH_SIZE).map(move |index| {
+                    fixture_codestream(width, height, CINEMA_2K_PROFILE, DCI_RESOLUTIONS, index)
+                })
+            })
+            .collect();
         the_device_pool_shows_what_the_cpu_pool_shows(
             &codestreams,
             DisplayRender::DcpXyz,
