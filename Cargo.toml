@@ -19,7 +19,7 @@ cosmic-text = { version = "0.17", default-features = false, features = ["std", "
 dirs = "6"
 dolby_vision = { version = "3.4", features = ["xml"] }
 ebur128 = "0.1.10"
-excalibur = { git = "https://github.com/GeoLang/excalibur.git", rev = "ca0dc61283994dfec4471f882efb0fd86c74008a", features = ["gpu"], optional = true }
+excalibur = { git = "https://github.com/GeoLang/excalibur.git", rev = "6de87a039cd5afbdad350801db4a2bae166525e7", features = ["gpu"], optional = true }
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "filter"], optional = true }
 grokj2k-sys = { git = "https://github.com/GrokImageCompression/grok.git", tag = "v20.4.3", optional = true }
 hevc_parser = "0.6"
