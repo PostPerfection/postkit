@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- **Lossless IMF pictures**: `j2k::imf_reversible_rsiz` gives the reversible IMF Rsiz of a raster, and an encode or a held still under one is lossless. `EncodingProfile.lossless` is set for the archival preset.
+- **Picture frames of any size are read**: `j2k::codestream_read_buffer` sizes the buffer from the picture. The preview, the player, `restore_package` and `unwrap_picture_mxf` stopped at 8 MiB, and a lossless UHD frame can be 40 MB.
 - **excalibur as the JPEG 2000 codec**: the `excalibur` feature encodes and decodes with excalibur in place of `grok-ffi`, and only one of the two can be on. The pipeline's encodes and the player's full resolution decodes run on its GPU plugin, `libgpup.so`. `jpeg2000` is the feature both codecs turn on.
 - **`device_decode::DecodeBatch`**: decodes a run of codestreams in one GPU batch into `xyz12le` pictures. A frame the device does not decode is handed back, and `begin` returns `None` while an encode has the device.
 - **Scope screen placement for the grok player**: `PresentationSettings.screen` is a `ScreenShape`. `ScreenShape::Scope` places the picture in a centred 2.39:1 band of the output, as a constant height scope screen shows it, and leaves the rest black. A flat picture is pillarboxed in the band and Fill crops to the band. `ScreenShape::Output`, the default, uses the whole output as before.

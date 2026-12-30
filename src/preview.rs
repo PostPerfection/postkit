@@ -365,10 +365,6 @@ use asdcplib::crypto::{AesDecContext, HmacContext};
 use asdcplib::jp2k::StereoscopicPhase;
 use std::io::Write as _;
 
-/// Largest picture frame we read into. DCI caps a 4K frame at 500 Mbps / 24 fps
-/// (~2.6 MB); 8 MB leaves comfortable headroom.
-pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-
 #[derive(Debug, thiserror::Error)]
 pub enum PreviewError {
     #[error("could not resolve picture essence: {0}")]
@@ -781,10 +777,11 @@ pub(crate) fn read_j2c_eye_frame(
     dec: Option<&mut AesDecContext>,
     hmac: Option<&mut HmacContext>,
 ) -> Result<Vec<u8>, PreviewError> {
-    let mut buf = vec![0u8; MAX_FRAME_BYTES];
+    let picture = reader.picture_descriptor()?;
+    let mut buf = crate::j2k::codestream_read_buffer(picture.stored_width, picture.stored_height);
     let size = reader.read_eye_frame(frame, eye, &mut buf, dec, hmac)?;
     buf.truncate(size);
-    // truncate keeps the whole MAX_FRAME_BYTES allocation
+    // Vec::truncate keeps the whole allocation
     buf.shrink_to_fit();
     Ok(buf)
 }

@@ -191,14 +191,13 @@ pub fn build_still_frames_with_fades(
     let params = CompressParams {
         edit_rate: fps,
         xyz_source_gamma: *xyz_source_gamma,
-        profile: *rsiz,
         encode_threads: *encode_threads,
         source_preparation: SourcePreparation {
             subtitle_burn: burn.clone(),
             watermark: watermark.clone(),
             colour_transform: colour_transform.clone(),
         },
-        ..CompressParams::default()
+        ..CompressParams::for_profile(*rsiz)
     };
     let fade_in = fades.fade_in_seconds.unwrap_or(0.0) * fps.as_f64();
     let fade_out = fades.fade_out_seconds.unwrap_or(0.0) * fps.as_f64();

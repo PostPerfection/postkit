@@ -1,4 +1,4 @@
-use crate::preview::{MAX_FRAME_BYTES, PictureReader, PreviewError};
+use crate::preview::{PictureReader, PreviewError};
 use asdcplib::EssenceType;
 use asdcplib::jp2k::PictureDescriptor;
 use std::path::Path;
@@ -97,7 +97,7 @@ pub fn unwrap_picture_mxf(
     let info = picture_mxf_info(mxf, &descriptor)?;
     std::fs::create_dir_all(out_dir)
         .map_err(|error| format!("cannot create {}: {error}", out_dir.display()))?;
-    let mut codestream = vec![0u8; MAX_FRAME_BYTES];
+    let mut codestream = crate::j2k::codestream_read_buffer(info.width, info.height);
     for frame in 0..descriptor.container_duration {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_string());

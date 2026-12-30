@@ -346,10 +346,29 @@ impl CompressParams {
     }
 }
 
+const DEFAULT_COMPRESSION_RATIO: f64 = 10.0;
+pub const LOSSLESS_COMPRESSION_RATIO: f64 = 1.0;
+
+impl CompressParams {
+    pub fn for_profile(rsiz: u16) -> Self {
+        let reversible = crate::j2k::is_reversible_imf_rsiz(rsiz);
+        Self {
+            profile: rsiz,
+            irreversible: !reversible,
+            compression_ratio: if reversible {
+                LOSSLESS_COMPRESSION_RATIO
+            } else {
+                DEFAULT_COMPRESSION_RATIO
+            },
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for CompressParams {
     fn default() -> Self {
         Self {
-            compression_ratio: 10.0,
+            compression_ratio: DEFAULT_COMPRESSION_RATIO,
             target_codestream_bytes: None,
             quality_psnr: None,
             codestream_byte_cap: None,
@@ -3338,6 +3357,87 @@ mod tests {
             reached >= TARGET_FLOOR,
             "{bytes} bytes is only {reached} of the {DEFAULT_TARGET_BYTES} byte target"
         );
+    }
+
+    #[cfg(feature = "excalibur")]
+    fn a_lossless_run_keeps_every_sample(cpu_only: bool) {
+        const FRAMES: u64 = 3;
+        for (width, height) in [(1920u32, 1080u32), (3840, 2160)] {
+            let rsiz =
+                crate::j2k::imf_reversible_rsiz(width, height, f64::from(FEATURE_FPS)).unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let mut next = 0u64;
+            initialize(0);
+            let result = encode_pipeline(
+                output.path(),
+                &CompressParams {
+                    cpu_only,
+                    ..CompressParams::for_profile(rsiz)
+                },
+                FRAMES,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(PhaseClocks::default()),
+                |_| {
+                    let frame = (next < FRAMES).then(|| noise_frame(next, width, height, 12));
+                    next += 1;
+                    frame
+                },
+                |_| {},
+            );
+            assert!(result.success, "{}", result.error);
+
+            let mut paths: Vec<_> = std::fs::read_dir(output.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            paths.sort();
+            assert_eq!(paths.len() as u64, FRAMES);
+            for (index, path) in paths.iter().enumerate() {
+                let codestream = std::fs::read(path).unwrap();
+                assert!(
+                    codestream.len() <= crate::j2k::codestream_read_buffer(width, height).len()
+                );
+                let header = crate::j2k::parse_j2k_header(&codestream).unwrap();
+                assert_eq!(header.profile, rsiz);
+                assert!(!header.irreversible_transform);
+                let decoded = crate::grok_decoder::decode(codestream, 0).unwrap();
+                let RawFrame::Packed { data, .. } = noise_frame(index as u64, width, height, 12)
+                else {
+                    unreachable!("a noise frame is packed");
+                };
+                let lost = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(sample, bytes)| {
+                        let source = i32::from(u16::from_be_bytes(**bytes));
+                        decoded.components[sample % 3][sample / 3] != source
+                    })
+                    .count();
+                assert_eq!(
+                    lost, 0,
+                    "{width}x{height} frame {index} lost {lost} samples"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "excalibur")]
+    #[test]
+    fn a_reversible_imf_profile_is_lossless_on_the_cpu() {
+        a_lossless_run_keeps_every_sample(true);
+    }
+
+    #[cfg(feature = "excalibur-gpu")]
+    #[test]
+    fn a_reversible_imf_profile_is_lossless_on_the_device() {
+        use_gpu_from_environment().unwrap();
+        let before = accelerated_frames();
+        a_lossless_run_keeps_every_sample(false);
+        let device_frames = accelerated_frames() - before;
+        use_cpu();
+        assert!(device_frames > 0, "no frame was encoded on the device");
     }
 
     #[cfg(feature = "grok-ffi")]

@@ -941,7 +941,6 @@ pub(crate) fn compress_params(
         codeblock_size: opts.codeblock_size,
         // grok only sizes the per-frame byte budget from this, so the whole rate is enough
         edit_rate: opts.fps,
-        profile: opts.rsiz,
         xyz_source_gamma: opts.source_colour.compressor_xyz_source_gamma(),
         encode_threads: opts.encode_threads,
         detect_picture_findings: opts.detect_picture_findings,
@@ -951,7 +950,7 @@ pub(crate) fn compress_params(
             watermark: opts.watermark.clone(),
             colour_transform,
         },
-        ..crate::grok_encoder::CompressParams::default()
+        ..crate::grok_encoder::CompressParams::for_profile(opts.rsiz)
     })
 }
 

@@ -142,6 +142,8 @@ const IMF_8K_MAX_RASTER: (u32, u32) = (8192, 6224);
 const IMF_2K_RSIZ_BASE: u16 = 0x0400;
 const IMF_4K_RSIZ_BASE: u16 = 0x0500;
 const IMF_8K_RSIZ_BASE: u16 = 0x0600;
+const REVERSIBLE_IMF_RSIZ_OFFSET: u16 = 0x0300;
+const REVERSIBLE_IMF_RSIZES: std::ops::RangeInclusive<u16> = 0x0700..=0x09ff;
 
 impl ImfProfile {
     /// The smallest IMF profile that holds a `width` x `height` picture.
@@ -194,6 +196,23 @@ const IMF_COMPONENTS: f64 = 3.0;
 /// alone asks for.
 const IMF_MAIN_LEVEL_ABOVE_SUB_LEVEL: u8 = 2;
 
+fn imf_main_level_for_sample_rate(width: u32, height: u32, frame_rate: f64) -> Result<u8, String> {
+    let megasamples_per_second =
+        width as f64 * height as f64 * IMF_COMPONENTS * frame_rate / 1_000_000.0;
+    IMF_MAIN_LEVEL_MEGASAMPLES_PER_SECOND
+        .iter()
+        .position(|&limit| megasamples_per_second <= limit as f64)
+        .map(|index| index as u8 + 1)
+        .ok_or_else(|| {
+            format!(
+                "{width}x{height} at {frame_rate} fps is {megasamples_per_second:.1} \
+                 megasamples per second, past the {} of IMF main level {}",
+                IMF_MAIN_LEVEL_MEGASAMPLES_PER_SECOND.last().unwrap(),
+                IMF_MAIN_LEVEL_MEGASAMPLES_PER_SECOND.len()
+            )
+        })
+}
+
 /// The lowest levels that cover a picture of this size and rate at this bit
 /// rate. Refuses anything past level 11 or sub level 9 rather than declaring a
 /// level the essence exceeds.
@@ -208,20 +227,7 @@ pub fn imf_levels(
             "IMF levels need a positive frame rate, got {frame_rate}"
         ));
     }
-    let megasamples_per_second =
-        width as f64 * height as f64 * IMF_COMPONENTS * frame_rate / 1_000_000.0;
-    let sample_rate_level = IMF_MAIN_LEVEL_MEGASAMPLES_PER_SECOND
-        .iter()
-        .position(|&limit| megasamples_per_second <= limit as f64)
-        .map(|index| index as u8 + 1)
-        .ok_or_else(|| {
-            format!(
-                "{width}x{height} at {frame_rate} fps is {megasamples_per_second:.1} \
-                 megasamples per second, past the {} of IMF main level {}",
-                IMF_MAIN_LEVEL_MEGASAMPLES_PER_SECOND.last().unwrap(),
-                IMF_MAIN_LEVEL_MEGASAMPLES_PER_SECOND.len()
-            )
-        })?;
+    let sample_rate_level = imf_main_level_for_sample_rate(width, height, frame_rate)?;
 
     let megabits_per_second = max_bits_per_second as f64 / 1_000_000.0;
     let sub_level = IMF_SUB_LEVEL_MEGABITS_PER_SECOND
@@ -259,6 +265,21 @@ pub fn imf_levels(
 /// low byte, sub level above main level.
 pub fn imf_rsiz(profile: ImfProfile, levels: ImfLevels) -> u16 {
     profile.rsiz_base() | ((levels.sub_level as u16) << 4) | levels.main_level as u16
+}
+
+pub fn imf_reversible_rsiz(width: u32, height: u32, frame_rate: f64) -> Result<u16, String> {
+    let profile = ImfProfile::for_raster(width, height)?;
+    let main_level = imf_main_level_for_sample_rate(width, height, frame_rate)?;
+    let levels = ImfLevels {
+        main_level,
+        // ST 2067-21 gives the reversible profiles sub level 0, which states no bit rate
+        sub_level: 0,
+    };
+    Ok(imf_rsiz(profile, levels) + REVERSIBLE_IMF_RSIZ_OFFSET)
+}
+
+pub fn is_reversible_imf_rsiz(rsiz: u16) -> bool {
+    REVERSIBLE_IMF_RSIZES.contains(&(rsiz & RSIZ_PROFILE_MASK))
 }
 
 pub const CINEMA_2K_RSIZ: u16 = 0x0003;
@@ -523,6 +544,15 @@ pub fn dci_codestream_byte_cap(fps: u32) -> u64 {
     31_250_000 / fps.max(1) as u64
 }
 
+const SMALLEST_READ_BUFFER_BYTES: usize = 8 << 20;
+// three 16-bit samples are 6 bytes, and noise coded without loss exceeds its samples by a tenth
+const READ_BUFFER_BYTES_PER_PIXEL: usize = 8;
+
+pub fn codestream_read_buffer(width: u32, height: u32) -> Vec<u8> {
+    let bytes = width as usize * height as usize * READ_BUFFER_BYTES_PER_PIXEL;
+    vec![0u8; bytes.max(SMALLEST_READ_BUFFER_BYTES)]
+}
+
 /// Analyse bitrate of a sequence of J2K files.
 pub fn analyse_bitrate(j2k_files: &[std::path::PathBuf], fps: f64) -> BitrateAnalysis {
     let mut frames = Vec::with_capacity(j2k_files.len());
@@ -684,6 +714,23 @@ mod tests {
         // 1 and 2 are not cinema profiles, whatever the DCI spec calls its own
         assert_eq!(J2kProfile::from(0x0001), J2kProfile::Unknown(1));
         assert_eq!(J2kProfile::from(0x0002), J2kProfile::Unknown(2));
+    }
+
+    #[test]
+    fn a_lossless_picture_composes_a_reversible_rsiz_with_no_sub_level() {
+        assert_eq!(imf_reversible_rsiz(3840, 2160, 24.0), Ok(0x0806));
+        assert_eq!(imf_reversible_rsiz(1920, 1080, 24.0), Ok(0x0703));
+        assert!(imf_reversible_rsiz(8193, 4320, 24.0).is_err());
+        for (rsiz, reversible) in [
+            (CINEMA_4K_RSIZ, false),
+            (0x0536, false),
+            (0x06ff, false),
+            (0x0703, true),
+            (0x0806, true),
+            (0x0a00, false),
+        ] {
+            assert_eq!(is_reversible_imf_rsiz(rsiz), reversible, "{rsiz:#06x}");
+        }
     }
 
     #[test]
