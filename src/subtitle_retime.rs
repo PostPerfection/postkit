@@ -82,6 +82,13 @@ pub fn subtitle_end_time_seconds(content: &str, fps: f64) -> Option<f64> {
     latest
 }
 
+pub fn subtitle_end_frame(content: &str, fps: f64) -> Option<u32> {
+    // cue ends are rounded to a millisecond, which puts some up to 0.5 ms past their frame
+    const MILLISECOND_ROUNDING_SECONDS: f64 = 0.0006;
+    subtitle_end_time_seconds(content, fps)
+        .map(|end_seconds| ((end_seconds - MILLISECOND_ROUNDING_SECONDS) * fps).ceil() as u32)
+}
+
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 const DCP_SUBTITLE_ROOTS: [&[u8]; 2] = [b"SubtitleReel", b"DCSubtitle"];
 
@@ -477,6 +484,28 @@ mod tests {
         </div></body></tt>"#;
         let d = subtitle_end_time_seconds(xml, 24.0).unwrap();
         assert!((d - 62.125).abs() < 1e-6, "got {d}");
+    }
+
+    #[test]
+    fn a_cue_ending_on_a_frame_ends_at_that_frame() {
+        for rate in [24u32, 25, 30, 48, 50, 60, 96, 100, 120] {
+            for frame in 1..rate * 3 {
+                let xml = format!(
+                    "<dcst:SubtitleReel xmlns:dcst=\"http://www.smpte-ra.org/schemas/428-7/2010/DCST\">\
+                     <dcst:TimeCodeRate>{rate}</dcst:TimeCodeRate><dcst:SubtitleList><dcst:Font>\
+                     <dcst:Subtitle TimeIn=\"00:00:00:00\" TimeOut=\"00:00:{:02}:{:02}\">\
+                     <dcst:Text>Line</dcst:Text></dcst:Subtitle></dcst:Font>\
+                     </dcst:SubtitleList></dcst:SubtitleReel>",
+                    frame / rate,
+                    frame % rate
+                );
+                assert_eq!(
+                    subtitle_end_frame(&xml, f64::from(rate)),
+                    Some(frame),
+                    "frame {frame} at {rate} fps"
+                );
+            }
+        }
     }
 
     #[test]

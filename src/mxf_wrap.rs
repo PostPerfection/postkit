@@ -1414,8 +1414,7 @@ fn wrap_timed_text(opts: &MxfWrapOptions) -> MxfTrackFile {
     };
 
     let fps = opts.fps_num as f64 / opts.fps_den.max(1) as f64;
-    let last_cue_frames = crate::subtitle_retime::subtitle_end_time_seconds(&xml_data, fps)
-        .map(|end_secs| (end_secs * fps).ceil() as u32);
+    let last_cue_frames = crate::subtitle_retime::subtitle_end_frame(&xml_data, fps);
     let duration_frames = match opts.timed_text_duration_frames {
         Some(declared) => {
             if let Some(cue_end) = last_cue_frames
