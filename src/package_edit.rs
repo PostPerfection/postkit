@@ -83,18 +83,21 @@ pub(crate) struct CplVocabulary {
     /// The ST 429-16 metadata title, kept consistent with the content title when
     /// the CPL carries one. IMF has no counterpart.
     metadata_content_title: Option<&'static str>,
+    packing_list_title: Option<&'static str>,
 }
 
 pub(crate) const DCP_VOCABULARY: CplVocabulary = CplVocabulary {
     content_title: "ContentTitleText",
     annotation: "AnnotationText",
     metadata_content_title: Some("meta:FullContentTitleText"),
+    packing_list_title: Some("AnnotationText"),
 };
 
 const IMF_VOCABULARY: CplVocabulary = CplVocabulary {
     content_title: "ContentTitle",
     annotation: "Annotation",
     metadata_content_title: None,
+    packing_list_title: None,
 };
 
 /// Which standard wrote this CPL, told by the element holding its title. Checked
@@ -214,6 +217,10 @@ pub fn edit_package(edit: &PackageEdit) -> Result<EditedPackage, String> {
             continue;
         }
         let mut updated = patch_pkl_cpl_asset(&content, &old_id, &new_id, &hash, size);
+        if let (Some(element), Some(title)) = (vocabulary.packing_list_title, edit.title.as_deref())
+        {
+            set_annotation(&mut updated, element, title);
+        }
         if crate::xmldsig::strip_signature(&mut updated) {
             unsigned_documents.push(file_name(&pkl));
         }
@@ -583,6 +590,31 @@ mod tests {
             "ContentTitleText",
             "NEW-TITLE_FTR_S_EN-XX_51_2K",
         );
+        let pkl = read(dir.path(), &format!("PKL_{PKL_ID}.xml"));
+        assert!(pkl.contains("<AnnotationText>NEW-TITLE_FTR_S_EN-XX_51_2K</AnnotationText>"));
+    }
+
+    #[test]
+    fn a_dcp_retitle_replaces_the_title_in_the_packing_list() {
+        let dir = tempfile::tempdir().unwrap();
+        write_package(dir.path(), &dcp_cpl_xml(None), ns::PKL_SMPTE);
+        let pkl_name = format!("PKL_{PKL_ID}.xml");
+        let titled = read(dir.path(), &pkl_name).replace(
+            "<IssueDate>",
+            &format!("<AnnotationText>{OLD_TITLE}</AnnotationText>\n  <IssueDate>"),
+        );
+        std::fs::write(dir.path().join(&pkl_name), titled).unwrap();
+
+        edit_package(&PackageEdit {
+            input: dir.path().to_path_buf(),
+            title: Some("Ben & Cléo".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let pkl = read(dir.path(), &pkl_name);
+        assert!(pkl.contains("<AnnotationText>Ben &amp; Cléo</AnnotationText>"));
+        assert!(!pkl.contains(OLD_TITLE));
     }
 
     #[test]
