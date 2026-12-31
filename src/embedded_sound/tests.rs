@@ -6,6 +6,7 @@ fn stream(index: usize, channels: u16, default: bool) -> AudioStream {
     AudioStream {
         index,
         channels,
+        rear_pair_first: false,
         default,
     }
 }
@@ -18,6 +19,7 @@ fn several_mono_tracks_join_in_track_order() {
         Some(EmbeddedSound {
             stream_indexes: vec![1, 2, 3, 4, 5, 6],
             channels: 6,
+            rear_pair_first: false,
         })
     );
 }
@@ -70,14 +72,19 @@ fn a_video_with_mono_tracks_gives_one_sound_with_a_channel_per_track() {
         "ffmpeg did not write the fixture"
     );
 
-    let sound = embedded_sound(&picture)
+    assert_first_frame(&picture, &TRACK_LEVELS);
+}
+
+fn assert_first_frame(picture: &Path, levels: &[f32]) {
+    let sound = embedded_sound(picture)
         .unwrap()
         .expect("the video carries sound");
-    assert_eq!(sound.channels, TRACK_LEVELS.len() as u16);
+    assert_eq!(sound.channels, levels.len() as u16);
+    let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("sound.wav");
     let extracted = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
-        .arg(&picture)
+        .arg(picture)
         .args(sound.ffmpeg_arguments(&[]))
         .args(["-c:a", "pcm_s24le"])
         .arg(&wav)
@@ -86,20 +93,57 @@ fn a_video_with_mono_tracks_gives_one_sound_with_a_channel_per_track() {
     assert!(extracted.success(), "ffmpeg did not take the sound");
 
     let mut reader = hound::WavReader::open(&wav).unwrap();
-    assert_eq!(reader.spec().channels, TRACK_LEVELS.len() as u16);
+    assert_eq!(reader.spec().channels, levels.len() as u16);
     let full_scale = (1 << 23) as f32;
     let first_frame: Vec<f32> = reader
         .samples::<i32>()
-        .take(TRACK_LEVELS.len())
+        .take(levels.len())
         .map(|sample| sample.unwrap() as f32 / full_scale)
         .collect();
-    for (channel, level) in TRACK_LEVELS.iter().enumerate() {
+    for (channel, level) in levels.iter().enumerate() {
         assert!(
             (first_frame[channel] - level).abs() < 0.001,
-            "channel {channel} is {} where its track is {level}",
+            "channel {channel} is {} and not {level}",
             first_frame[channel]
         );
     }
+}
+
+fn eight_channel_video(picture: &Path, filter: &str) {
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=64x48:rate=24:duration=1")
+        .args(["-f", "lavfi", "-i"])
+        .arg("aevalsrc=0.1|0.2|0.3|0.4|0.5|0.6|0.7|0.8:c=7.1:sample_rate=48000:duration=1")
+        .args(["-af", filter])
+        .args(["-c:v", "libx264", "-c:a", "pcm_s24le"])
+        .arg(picture)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+}
+
+#[test]
+fn a_declared_seven_one_track_gives_the_side_pair_before_the_rear_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = dir.path().join("seven_one.mov");
+    eight_channel_video(&picture, "anull");
+    assert_first_frame(&picture, &[0.1, 0.2, 0.3, 0.4, 0.7, 0.8, 0.5, 0.6]);
+}
+
+#[test]
+fn eight_channels_with_no_layout_keep_their_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = dir.path().join("eight_channels.mkv");
+    eight_channel_video(
+        &picture,
+        "pan=8c|c0=c0|c1=c1|c2=c2|c3=c3|c4=c4|c5=c5|c6=c6|c7=c7",
+    );
+    assert_first_frame(&picture, &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
 }
 
 #[test]
@@ -107,6 +151,7 @@ fn one_track_with_no_filters_maps_the_stream_itself() {
     let sound = EmbeddedSound {
         stream_indexes: vec![2],
         channels: 6,
+        rear_pair_first: false,
     };
     assert_eq!(sound.ffmpeg_arguments(&[]), ["-map", "0:2"]);
     assert_eq!(
@@ -143,6 +188,7 @@ fn one_mono_track_of_a_transport_stream_stays_mono() {
         Some(EmbeddedSound {
             stream_indexes: vec![1],
             channels: 1,
+            rear_pair_first: false,
         })
     );
 }
