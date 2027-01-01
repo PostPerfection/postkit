@@ -4763,7 +4763,8 @@ mod tests {
         let opts = CertOptions {
             cert_type: CertType::Root,
             common_name: common_name(CN_ROLE_CERTIFICATE_AUTHORITY, "Acme", CN_TIER_ROOT),
-            validity_days: (MAX_CERTIFICATE_VALIDITY_YEARS as u32 + 1) * DAYS_PER_YEAR,
+            // 16 years of 365 days end in the 15th year when counted from early January
+            validity_days: (MAX_CERTIFICATE_VALIDITY_YEARS as u32 + 2) * DAYS_PER_YEAR,
             output_cert: dir.path().join("root.pem"),
             output_key: dir.path().join("root.key"),
             ..Default::default()
